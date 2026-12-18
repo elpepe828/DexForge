@@ -281,4 +281,7 @@
     <string name="deobf_error_offline">No internet connection detected. Connect to a network and try again.</string>
     <string name="deobf_error_initial_stall">No initial response received from %1$s after %2$d s. Check your network, App Check status, or try fast mode.</string>
     <string name="deobf_error_app_check">Firebase App Check verification failed: %1$s</string>
+    <string name="deobf_auto_fallback_badge">Auto-switched to Flash-Lite (primary busy or slow)</string>
+    <string name="deobf_error_response_stopped">The AI response exceeded the token limit. Try fast mode or a smaller class.</string>
+    <string name="deobf_error_rate_limited">AI service is temporarily busy or rate-limited. Wait a moment and retry.</string>
 </resources>

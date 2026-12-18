@@ -95,16 +95,55 @@ object JavaSymbolRenamer {
   fun prepareCompactContextForAi(
     javaSource: String,
     topLevelClassSimpleName: String?,
-    maxChars: Int = 18_000,
+    maxChars: Int = 12_000,
   ): CompactedJavaContext {
-    // 1. Collect candidate obfuscated symbols + occurrence counts & heuristic kinds.
+    // 1. Compact Java source first so boilerplate imports/comments never slow token scanning.
+    val compactedLines = ArrayList<String>()
+    var previousBlank = false
+    for (rawLine in javaSource.lineSequence()) {
+      val trimmedEnd = rawLine.trimEnd()
+      val trimmed = trimmedEnd.trim()
+      if (trimmed.isEmpty()) {
+        if (!previousBlank && compactedLines.isNotEmpty()) {
+          compactedLines += ""
+          previousBlank = true
+        }
+        continue
+      }
+      if (STANDARD_IMPORT_PREFIXES.any { trimmed.startsWith(it) }) continue
+      if (trimmed.startsWith("/* JADX") || trimmed.startsWith("// JADX") ||
+        trimmed.startsWith("/* compiled from:") || trimmed.startsWith("/* renamed from:")
+      ) {
+        continue
+      }
+      previousBlank = false
+      // Shrink 4-space indentation down to 2 spaces to cut token count cleanly.
+      var leadingSpaces = 0
+      while (leadingSpaces < trimmedEnd.length && trimmedEnd[leadingSpaces] == ' ') {
+        leadingSpaces++
+      }
+      val shrunkIndent = " ".repeat((leadingSpaces + 1) / 2)
+      compactedLines += "$shrunkIndent$trimmed"
+    }
+
+    val joined = compactedLines.joinToString("\n").trim()
+    val finalCode = if (joined.length > maxChars) {
+      val cutoff = joined.lastIndexOf('\n', maxChars).takeIf { it > maxChars / 2 } ?: maxChars
+      joined.substring(0, cutoff) + "\n// ... [truncated for analysis]"
+    } else {
+      joined
+    }
+
+    // 2. Collect candidate obfuscated symbols from the compacted code being sent to the model
+    // so the candidate list matches what is actually analyzed and stays fast on huge classes.
+    val scanSource = if (finalCode.length > 60_000) finalCode.substring(0, 60_000) else finalCode
     val counts = LinkedHashMap<String, Int>()
     val kindScores = HashMap<String, MutableMap<DeobfuscationSymbolKind, Int>>()
     val tokensList = ArrayList<JavaToken>(1024)
     val tokenInPkgOrImport = ArrayList<Boolean>(1024)
     val tokenIsAnno = ArrayList<Boolean>(1024)
 
-    scanJavaTokens(javaSource) { token, inPkgOrImp, isAnno ->
+    scanJavaTokens(scanSource) { token, inPkgOrImp, isAnno ->
       if (token.kind != TokenKind.WHITESPACE && token.kind != TokenKind.COMMENT) {
         tokensList += token
         tokenInPkgOrImport += inPkgOrImp
@@ -154,44 +193,7 @@ object JavaSymbolRenamer {
         ObfuscatedCandidate(name = name, kindHint = bestKind, occurrences = count)
       }
 
-    // 2. Compact Java source without losing semantic context (API calls, strings, control flow).
-    val compactedLines = ArrayList<String>()
-    var previousBlank = false
-    for (rawLine in javaSource.lineSequence()) {
-      val trimmedEnd = rawLine.trimEnd()
-      val trimmed = trimmedEnd.trim()
-      if (trimmed.isEmpty()) {
-        if (!previousBlank && compactedLines.isNotEmpty()) {
-          compactedLines += ""
-          previousBlank = true
-        }
-        continue
-      }
-      if (STANDARD_IMPORT_PREFIXES.any { trimmed.startsWith(it) }) continue
-      if (trimmed.startsWith("/* JADX") || trimmed.startsWith("// JADX") ||
-        trimmed.startsWith("/* compiled from:") || trimmed.startsWith("/* renamed from:")
-      ) {
-        continue
-      }
-      previousBlank = false
-      // Shrink 4-space indentation down to 2 spaces to cut token count cleanly.
-      var leadingSpaces = 0
-      while (leadingSpaces < trimmedEnd.length && trimmedEnd[leadingSpaces] == ' ') {
-        leadingSpaces++
-      }
-      val shrunkIndent = " ".repeat((leadingSpaces + 1) / 2)
-      compactedLines += "$shrunkIndent$trimmed"
-    }
-
-    val joined = compactedLines.joinToString("\n").trim()
-    val finalCode = if (joined.length > maxChars) {
-      val cutoff = joined.lastIndexOf('\n', maxChars).takeIf { it > maxChars / 2 } ?: maxChars
-      joined.substring(0, cutoff) + "\n// ... [truncated for analysis]"
-    } else {
-      joined
-    }
-
-    val isSmallClass = finalCode.length <= 2_600 && candidates.size <= 10
+    val isSmallClass = finalCode.length <= 3_500 && candidates.size <= 14
     return CompactedJavaContext(
       compactCode = finalCode,
       candidates = candidates,

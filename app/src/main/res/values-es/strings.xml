@@ -281,4 +281,7 @@
     <string name="deobf_error_offline">Sin conexión a internet. Conéctate a una red e inténtalo de nuevo.</string>
     <string name="deobf_error_initial_stall">No se recibió respuesta inicial de %1$s tras %2$d s. Revisa la conexión, App Check o prueba el modo rápido.</string>
     <string name="deobf_error_app_check">Falló la verificación de Firebase App Check: %1$s</string>
+    <string name="deobf_auto_fallback_badge">Cambio automático a Flash-Lite (modelo principal lento o saturado)</string>
+    <string name="deobf_error_response_stopped">La respuesta de la IA superó el límite de salida. Prueba el modo rápido o una clase más pequeña.</string>
+    <string name="deobf_error_rate_limited">El servicio de IA está ocupado o alcanzó el límite temporal. Espera un momento y reintenta.</string>
 </resources>

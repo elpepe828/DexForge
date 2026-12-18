@@ -285,13 +285,67 @@ object JavaToDexCompiler {
         }
       """.trimIndent()
 
+      val obfuscatedCartSource = """
+        package p000a;
+
+        import java.util.ArrayList;
+
+        public class C0001a {
+            private final ArrayList f1a = new ArrayList();
+            private double f2b;
+            private int f3c;
+
+            public C0001a(int a) {
+                this.f3c = a;
+                this.f2b = 0.0;
+            }
+
+            public boolean m1a(String a, double b) {
+                if (a == null || a.trim().isEmpty() || b <= 0.0) {
+                    return false;
+                }
+                if (this.f1a.size() >= this.f3c) {
+                    return false;
+                }
+                this.f1a.add(a.trim());
+                this.f2b += b;
+                return true;
+            }
+
+            public double m2b(String a) {
+                double b = this.f2b;
+                if (a != null) {
+                    String c = a.trim().toUpperCase();
+                    if ("SAVE10".equals(c)) {
+                        b = b * 0.9;
+                    } else if ("SAVE25".equals(c)) {
+                        b = b * 0.75;
+                    }
+                }
+                if (b < 0.0) {
+                    return 0.0;
+                }
+                return Math.round(b * 100.0) / 100.0;
+            }
+
+            public String m3c(String a) {
+                double b = m2b(a);
+                StringBuilder sb = new StringBuilder();
+                sb.append("Items: ").append(this.f1a.size());
+                sb.append(", Total: $").append(b);
+                return sb.toString();
+            }
+        }
+      """.trimIndent()
+
       val outcome = compileWithEcjCore(
         sources = listOf(
           SourceUnitSpec("com.dexforge.demo.DemoGreeter", greeterSource),
           SourceUnitSpec("com.dexforge.demo.LicenseCalculator", calcSource),
+          SourceUnitSpec("p000a.C0001a", obfuscatedCartSource),
         ),
         dexClassMap = emptyMap(),
-        extraPackages = listOf("com.dexforge.demo"),
+        extraPackages = listOf("com.dexforge.demo", "p000a"),
         classesOutDir = classesDir,
       )
       if (!outcome.success) {

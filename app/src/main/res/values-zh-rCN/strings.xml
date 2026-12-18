@@ -281,4 +281,7 @@
     <string name="deobf_error_offline">未检测到网络连接，请联网后重试。</string>
     <string name="deobf_error_initial_stall">%2$d 秒内未收到 %1$s 的初始响应。请检查网络、App Check 状态或切换快速模式。</string>
     <string name="deobf_error_app_check">Firebase App Check 验证失败: %1$s</string>
+    <string name="deobf_auto_fallback_badge">已自动切换至 Flash-Lite（主模型繁忙或较慢）</string>
+    <string name="deobf_error_response_stopped">AI 响应超出输出长度限制，请尝试快速模式或更小的类。</string>
+    <string name="deobf_error_rate_limited">AI 服务暂时繁忙或触发限流，请稍后再试。</string>
 </resources>

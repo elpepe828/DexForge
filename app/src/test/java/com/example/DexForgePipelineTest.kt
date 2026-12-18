@@ -53,7 +53,7 @@ class DexForgePipelineTest {
       // 3. Extract classes.dex and decompile to Java via Jadx
       val extractedDex = File(root, "classes.dex")
       ApkArchiveEngine.extractArchiveEntry(sampleApk, "classes.dex", extractedDex)
-      val javaSource = JavaDecompilerEngine.openDexSession(root, extractedDex, "classes.dex").use { session ->
+      val (javaSource, obfJavaSource) = JavaDecompilerEngine.openDexSession(root, extractedDex, "classes.dex").use { session ->
         val classes = session.listClasses()
         val calcClass = classes.firstOrNull { it.fullName == "com.dexforge.demo.LicenseCalculator" }
         assertTrue(calcClass != null)
@@ -62,9 +62,23 @@ class DexForgePipelineTest {
           calcClass?.methodNames?.contains("isFeatureUnlocked") == true,
         )
         assertTrue(calcClass?.methodNames?.none { it == "<init>" || it == "<clinit>" } == true)
-        session.decompileClassToJava("com.dexforge.demo.LicenseCalculator")
+        val obfClass = classes.firstOrNull { it.fullName == "p000a.C0001a" }
+        assertTrue("Expected obfuscated sample class p000a.C0001a in DemoSandbox.apk", obfClass != null)
+        session.decompileClassToJava("com.dexforge.demo.LicenseCalculator") to
+          session.decompileClassToJava("p000a.C0001a")
       }
       assertTrue(javaSource.contains("isFeatureUnlocked"))
+      assertTrue(obfJavaSource.contains("SAVE10"))
+      val obfCompacted = com.example.engine.JavaSymbolRenamer.prepareCompactContextForAi(
+        javaSource = obfJavaSource,
+        topLevelClassSimpleName = "C0001a",
+      )
+      assertTrue(obfCompacted.isSmallClass)
+      val obfNames = obfCompacted.candidates.map { it.name }.toSet()
+      assertTrue(
+        "Expected obfuscated candidates in p000a.C0001a, got $obfNames",
+        obfNames.containsAll(setOf("C0001a", "f1a", "f2b", "f3c", "m1a", "m2b", "m3c")),
+      )
 
       // 4. Edit Java code and recompile -> DEX patch -> merge into classes.dex
       val editedJava = javaSource.replace("tierLevel >= 2", "tierLevel >= 1")

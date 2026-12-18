@@ -134,7 +134,7 @@ fun isNetworkAvailable(context: Context): Boolean {
 
 suspend fun verifyAppCheckAndNetwork(
   context: Context,
-  timeoutMs: Long = 10_000L,
+  timeoutMs: Long = 12_000L,
 ) {
   if (!isNetworkAvailable(context)) {
     throw NoNetworkException("No active internet connection.")

@@ -174,8 +174,9 @@ sealed interface DeobfuscationUiState {
     val awaitingContinueDecision: Boolean = false,
     val useFastModel: Boolean = false,
     val phase: DeobfuscationPhase = DeobfuscationPhase.PREPARING_CONTEXT,
-    val activeModelName: String = "gemini-3.8-flash",
+    val activeModelName: String = "gemini-4-hydrogen",
     val autoFastSelected: Boolean = false,
+    val autoFallbackUsed: Boolean = false,
     val candidateCount: Int = 0,
     val isSlowInitialConnection: Boolean = false,
   ) : DeobfuscationUiState

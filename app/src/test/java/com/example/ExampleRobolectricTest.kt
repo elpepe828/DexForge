@@ -24,6 +24,9 @@ import com.example.ui.theme.DexForgeTheme
 import com.example.util.AppCheckAttestationException
 import com.example.util.LocaleManager
 import com.example.util.NoNetworkException
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -347,11 +350,11 @@ class ExampleRobolectricTest {
     assertEquals("Sin red", offline)
 
     val stall = AiDeobfuscationEngine.formatErrorMessage(
-      error = AiConnectionStallException("stalled", "gemini-3.8-flash", 35, isInitialStall = true),
+      error = AiConnectionStallException("stalled", "gemini-4-hydrogen", 22, isInitialStall = true),
       fallback = "fallback",
       stallInitialText = { model, secs -> "Stalled on $model at ${secs}s" },
     )
-    assertEquals("Stalled on gemini-3.8-flash at 35s", stall)
+    assertEquals("Stalled on gemini-4-hydrogen at 22s", stall)
 
     val appCheck = AiDeobfuscationEngine.formatErrorMessage(
       error = AppCheckAttestationException("debug token rejected"),
@@ -359,5 +362,113 @@ class ExampleRobolectricTest {
       appCheckText = { detail -> "AppCheck: $detail" },
     )
     assertEquals("AppCheck: debug token rejected", appCheck)
+
+    val quota = AiDeobfuscationEngine.formatErrorMessage(
+      error = QuotaExceededException::class.java.getDeclaredConstructor(String::class.java, Throwable::class.java)
+        .newInstance("Quota exceeded", null),
+      fallback = "fallback",
+      rateLimitedText = "Rate limited",
+    )
+    assertEquals("Rate limited", quota)
+  }
+
+  @Test
+  fun `ai deobfuscation failover classifier allows transient errors only`() {
+    val reqTimeout = RequestTimeoutException::class.java
+      .getDeclaredConstructor(String::class.java, Throwable::class.java, List::class.java)
+      .newInstance("timeout", null, emptyList<Any>())
+    val quota = QuotaExceededException::class.java
+      .getDeclaredConstructor(String::class.java, Throwable::class.java)
+      .newInstance("quota", null)
+    val serverCtor = ServerException::class.java
+      .getDeclaredConstructor(String::class.java, Throwable::class.java)
+
+    assertTrue(AiDeobfuscationEngine.isTransientAiFailure(reqTimeout))
+    assertTrue(AiDeobfuscationEngine.isTransientAiFailure(quota))
+    assertTrue(AiDeobfuscationEngine.isTransientAiFailure(serverCtor.newInstance("HTTP 503 Service Unavailable", null)))
+    assertTrue(AiDeobfuscationEngine.isTransientAiFailure(serverCtor.newInstance("HTTP 429 too many requests", null)))
+    assertTrue(
+      AiDeobfuscationEngine.isTransientAiFailure(
+        AiConnectionStallException("stall", AiDeobfuscationEngine.PRIMARY_MODEL_NAME, 22, isInitialStall = true)
+      )
+    )
+
+    assertFalse(AiDeobfuscationEngine.isTransientAiFailure(serverCtor.newInstance("HTTP 400 Invalid argument", null)))
+    assertFalse(AiDeobfuscationEngine.isTransientAiFailure(serverCtor.newInstance("HTTP 403 App Check token invalid", null)))
+    assertFalse(AiDeobfuscationEngine.isTransientAiFailure(AppCheckAttestationException("missing token")))
+    assertFalse(AiDeobfuscationEngine.isTransientAiFailure(NoNetworkException("offline")))
+  }
+
+  @Test
+  fun `deobfuscation dialog displays auto-fallback badge when switched to Flash-Lite`() {
+    val sampleClass = DexClassInfo(
+      fullName = "com.demo.BigClass",
+      packageName = "com.demo",
+      simpleName = "BigClass",
+      dexEntryName = "classes.dex",
+      methodCount = 20,
+      fieldCount = 10,
+      isInterface = false,
+      isEnum = false,
+    )
+    composeRule.activityRule.scenario.onActivity { activity ->
+      activity.setContent {
+        DexForgeTheme(darkTheme = true) {
+          JavaCodeEditorScreen(
+            state = DexEditorState(
+              targetFilePath = "/tmp/classes.dex",
+              targetApkPath = null,
+              targetDisplayName = "classes.dex",
+              selectedClass = sampleClass,
+              showClassBrowser = false,
+              decompilerMode = DecompilerMode.JAVA,
+              javaCode = "class BigClass {}",
+              deobfuscationState = DeobfuscationUiState.Loading(
+                elapsedSeconds = 26,
+                streamedChars = 0,
+                chunkCount = 0,
+                awaitingContinueDecision = false,
+                useFastModel = false,
+                phase = DeobfuscationPhase.CONNECTING_MODEL,
+                activeModelName = AiDeobfuscationEngine.FAST_MODEL_NAME,
+                autoFallbackUsed = true,
+                candidateCount = 12,
+                isSlowInitialConnection = true,
+              ),
+            ),
+            onSelectClass = {},
+            onOpenPackageFolder = {},
+            onNavigateUpFolder = {},
+            onOpenClassBrowser = {},
+            onReturnToCodeEditor = {},
+            onCompileAndReturnToBrowser = {},
+            onDiscardAndReturnToBrowser = {},
+            onSwitchDexEntry = {},
+            onSearchQueryChange = {},
+            onSearchScopeChange = {},
+            onModeChange = {},
+            onCodeChange = {},
+            onUndo = {},
+            onRedo = {},
+            onCompileToDex = {},
+            onSaveAndSign = { _, _, _ -> },
+            onAnalyzeObfuscated = {},
+            onAnalyzeObfuscatedFast = {},
+            onContinueDeobfWaiting = {},
+            onToggleDeobfSuggestion = {},
+            onSetAllDeobfSelected = {},
+            onApplyDeobfSuggestions = {},
+            onDismissDeobfDialog = {},
+            onExportSavedFile = {},
+            onShareSavedFile = {},
+            onDismissSavedBanner = {},
+            onClose = {},
+          )
+        }
+      }
+    }
+
+    composeRule.onNodeWithTag("deobf_meta_text").assertIsDisplayed()
+    composeRule.onNodeWithTag("deobf_slow_connect_card").assertDoesNotExist()
   }
 }

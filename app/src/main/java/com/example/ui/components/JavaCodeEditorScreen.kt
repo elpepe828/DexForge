@@ -1004,7 +1004,7 @@ private fun ContextDeobfuscationDialog(
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   modifier = Modifier.testTag("deobf_phase_text"),
                 )
-                if (uiState.candidateCount > 0 || uiState.autoFastSelected) {
+                if (uiState.candidateCount > 0 || uiState.autoFastSelected || uiState.autoFallbackUsed) {
                   val metaParts = buildList {
                     if (uiState.candidateCount > 0) {
                       add(stringResource(R.string.deobf_candidates_detected, uiState.candidateCount))
@@ -1012,11 +1012,15 @@ private fun ContextDeobfuscationDialog(
                     if (uiState.autoFastSelected) {
                       add(stringResource(R.string.deobf_auto_fast_badge))
                     }
+                    if (uiState.autoFallbackUsed) {
+                      add(stringResource(R.string.deobf_auto_fallback_badge))
+                    }
                   }
                   Text(
                     text = metaParts.joinToString(" • "),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.testTag("deobf_meta_text"),
                   )
                 }
               }
@@ -1025,6 +1029,7 @@ private fun ContextDeobfuscationDialog(
             if (uiState.isSlowInitialConnection &&
               !uiState.useFastModel &&
               !uiState.autoFastSelected &&
+              !uiState.autoFallbackUsed &&
               !uiState.awaitingContinueDecision
             ) {
               Surface(

@@ -1151,6 +1151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                   chunkCount = progress.chunkCount,
                   activeModelName = progress.activeModelName,
                   autoFastSelected = progress.autoFastSelected,
+                  autoFallbackUsed = progress.autoFallbackUsed,
                   candidateCount = progress.candidateCount,
                   isSlowInitialConnection = progress.isSlowInitialConnection,
                 )
@@ -1198,6 +1199,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           offlineText = str(R.string.deobf_error_offline),
           stallInitialText = { model, secs -> str(R.string.deobf_error_initial_stall, model, secs) },
           appCheckText = { detail -> str(R.string.deobf_error_app_check, detail) },
+          responseStoppedText = str(R.string.deobf_error_response_stopped),
+          rateLimitedText = str(R.string.deobf_error_rate_limited),
         )
         _uiState.update { state ->
           val curr = state.dexEditor ?: return@update state

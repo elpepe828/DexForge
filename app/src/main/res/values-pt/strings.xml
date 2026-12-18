@@ -281,4 +281,7 @@
     <string name="deobf_error_offline">Sem conexão com a internet. Conecte-se a uma rede e tente novamente.</string>
     <string name="deobf_error_initial_stall">Nenhuma resposta inicial recebida de %1$s após %2$d s. Verifique a rede, o App Check ou tente o modo rápido.</string>
     <string name="deobf_error_app_check">Falha na verificação do Firebase App Check: %1$s</string>
+    <string name="deobf_auto_fallback_badge">Alternado automaticamente para Flash-Lite (principal lento ou ocupado)</string>
+    <string name="deobf_error_response_stopped">A resposta da IA excedeu o limite de tokens. Tente o modo rápido ou uma classe menor.</string>
+    <string name="deobf_error_rate_limited">O serviço de IA está temporariamente ocupado ou limitado. Aguarde um instante e tente novamente.</string>
 </resources>

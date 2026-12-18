@@ -27,6 +27,7 @@ class WorkspaceRepository(private val context: Context) {
   val exportsDir: File = File(workspaceRoot, "Exportados").apply { mkdirs() }
   val cacheDir: File = File(context.cacheDir, "dexforge_work").apply { mkdirs() }
   private val profilesFile = File(context.filesDir, "keystore_profiles.json")
+  private val prefs = context.getSharedPreferences("dexforge_workspace", Context.MODE_PRIVATE)
 
   fun ensureInitialized(): List<KeystoreProfile> {
     val defaultKeystoreFile = File(keystoresDir, "dexforge_default.p12")
@@ -61,13 +62,19 @@ class WorkspaceRepository(private val context: Context) {
     }
 
     val demoApk = File(apksDir, "DemoSandbox.apk")
-    if (!demoApk.exists() && apksDir.listFiles().isNullOrEmpty()) {
-      runCatching {
+    val sampleSchemaVersion = prefs.getInt("sample_apk_version", 1)
+    val shouldSeedFresh = !demoApk.exists() && apksDir.listFiles().isNullOrEmpty()
+    val shouldUpgradeExistingSample = demoApk.exists() && sampleSchemaVersion < 2
+    if (shouldSeedFresh || shouldUpgradeExistingSample) {
+      val created = runCatching {
         JavaToDexCompiler.createSampleApk(
           workRoot = cacheDir,
           outputApkFile = demoApk,
           keystoreProfile = profiles.first(),
         )
+      }.isSuccess
+      if (created) {
+        prefs.edit().putInt("sample_apk_version", 2).apply()
       }
     }
 
