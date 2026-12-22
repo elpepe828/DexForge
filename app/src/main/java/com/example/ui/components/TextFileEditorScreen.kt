@@ -78,10 +78,10 @@ fun TextFileEditorScreen(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = if (state.isReadOnly) {
-              stringResource(R.string.readonly_binary_xml)
-            } else {
-              stringResource(R.string.lines_count, state.content.lines().size)
+            text = when {
+              state.isReadOnly -> stringResource(R.string.readonly_binary_xml)
+              state.isBinaryXml -> stringResource(R.string.editable_binary_xml, state.content.lines().size)
+              else -> stringResource(R.string.lines_count, state.content.lines().size)
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

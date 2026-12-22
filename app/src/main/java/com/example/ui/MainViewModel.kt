@@ -12,13 +12,18 @@ import com.example.data.WorkspaceRepository
 import com.example.engine.AiDeobfuscationEngine
 import com.example.engine.ApkArchiveEngine
 import com.example.engine.AxmlDecoder
+import com.example.engine.ClassSymbolMapping
 import com.example.engine.DeobfuscationPlan
 import com.example.engine.DeobfuscationProgress
 import com.example.engine.JavaDecompilerEngine
 import com.example.engine.JavaDecompilerSession
 import com.example.engine.JavaSymbolRenamer
 import com.example.engine.JavaToDexCompiler
+import com.example.engine.MappingStore
+import com.example.engine.SmaliCompiler
 import com.example.model.ApkMetadataSummary
+import com.example.model.AssetPreviewKind
+import com.example.model.AssetPreviewState
 import com.example.model.DecompilerMode
 import com.example.model.DeobfuscationPhase
 import com.example.model.DeobfuscationUiState
@@ -29,8 +34,12 @@ import com.example.model.FileEntry
 import com.example.model.KeystoreProfile
 import com.example.model.PaneSourceType
 import com.example.model.PaneState
+import com.example.model.PatchHistoryEntry
 import com.example.model.SignatureReport
+import com.example.model.ZipAlignReport
 import com.example.util.LocaleManager
+import com.android.tools.smali.dexlib2.iface.ClassDef
+import android.graphics.BitmapFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +71,8 @@ data class TextEditorModalState(
   val archivePath: String?,
   val archiveEntryPath: String?,
   val isReadOnly: Boolean = false,
+  val isBinaryXml: Boolean = false,
+  val originalBinaryBytes: ByteArray? = null,
 )
 
 data class MainUiState(
@@ -72,10 +83,12 @@ data class MainUiState(
   val apkInspector: ApkMetadataSummary? = null,
   val dexEditor: DexEditorState? = null,
   val textEditor: TextEditorModalState? = null,
+  val assetPreview: AssetPreviewState? = null,
   val keystoreProfiles: List<KeystoreProfile> = emptyList(),
   val selectedKeystoreId: String? = null,
   val signerApkPath: String? = null,
   val signerVerification: SignatureReport? = null,
+  val signerZipAlign: ZipAlignReport? = null,
   val isSigning: Boolean = false,
   val signV1: Boolean = true,
   val signV2: Boolean = true,
@@ -98,7 +111,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var activeDexWorkingDir: File? = null
   private val activeDexWorkingFiles = ConcurrentHashMap<String, File>()
   private val modifiedDexEntries = ConcurrentHashMap.newKeySet<String>()
+  private val originalClassSnapshots = ConcurrentHashMap<String, List<ClassDef>>()
+  private var activeMappings = linkedMapOf<String, ClassSymbolMapping>()
+  private var activeMappingKey: String = ""
   private var siblingDexExtractionJob: Job? = null
+  private var refSearchJob: Job? = null
   private var deobfuscationJob: Job? = null
   private var deobfuscationTickerJob: Job? = null
   private val nextDeobfuscationPromptAtSeconds = AtomicInteger(DEFAULT_DEOBFUSCATION_CHECK_IN_SECONDS)
@@ -113,6 +130,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     useFastModel: Boolean,
     onProgress: (DeobfuscationProgress) -> Unit,
   ) -> DeobfuscationPlan = { full, simple, code, lang, fast, onProgress ->
+    val relatedCtx = runCatching {
+      activeDecompilerSession?.buildRelatedClassSignatures(full, code, activeMappings).orEmpty()
+    }.getOrDefault("")
     AiDeobfuscationEngine.analyzeClassForDeobfuscation(
       context = getApplication(),
       fullClassName = full,
@@ -120,6 +140,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       javaSource = code,
       languageTag = lang,
       useFastModel = fast,
+      relatedClassContext = relatedCtx,
       onProgress = onProgress,
     )
   }
@@ -279,6 +300,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val archPath = pane.archiveFilePath ?: return
         if (entry.isDex) {
           openDexEntryFromApk(archPath, entry.path)
+        } else if (entry.isImage || entry.isFont) {
+          openArchiveAssetPreview(archPath, entry.path, if (entry.isImage) AssetPreviewKind.IMAGE else AssetPreviewKind.FONT)
         } else if (entry.isEditableText || entry.extension == "xml") {
           openArchiveTextEntry(archPath, entry.path)
         } else {
@@ -309,11 +332,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       entry.isApk -> {
         inspectApk(File(entry.path))
       }
+      entry.isSplitBundle -> {
+        mergeSplitBundle(File(entry.path))
+      }
       entry.isZipLike -> {
         openArchiveInPane(paneId, File(entry.path))
       }
       entry.isDex -> {
         openStandaloneDex(File(entry.path))
+      }
+      entry.isImage || entry.isFont -> {
+        openLocalAssetPreview(File(entry.path), if (entry.isImage) AssetPreviewKind.IMAGE else AssetPreviewKind.FONT)
       }
       entry.isEditableText -> {
         openLocalTextFile(File(entry.path))
@@ -660,14 +689,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun sendApkToSigner(apkPath: String) {
     viewModelScope.launch(Dispatchers.IO) {
-      val report = ApkArchiveEngine.verifyApkSignature(File(apkPath))
+      val file = File(apkPath)
+      val report = ApkArchiveEngine.verifyApkSignature(file)
+      val align = ApkArchiveEngine.verifyZipAlignment(file)
       _uiState.update {
         it.copy(
           apkInspector = null,
           destination = MainNavDestination.SIGNER_STUDIO,
           signerApkPath = apkPath,
           signerVerification = report,
+          signerZipAlign = align,
         )
+      }
+    }
+  }
+
+  // --- Asset Preview (Images & Fonts) ---
+
+  fun openLocalAssetPreview(file: File, kind: AssetPreviewKind) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val (w, h) = if (kind == AssetPreviewKind.IMAGE) {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
+        opts.outWidth.coerceAtLeast(0) to opts.outHeight.coerceAtLeast(0)
+      } else 0 to 0
+      _uiState.update {
+        it.copy(
+          assetPreview = AssetPreviewState(
+            title = file.name,
+            kind = kind,
+            tempFilePath = file.absolutePath,
+            sizeBytes = file.length(),
+            imageWidth = w,
+            imageHeight = h,
+          )
+        )
+      }
+    }
+  }
+
+  fun openArchiveAssetPreview(archivePath: String, entryPath: String, kind: AssetPreviewKind) {
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        val ext = entryPath.substringAfterLast('.', "bin")
+        val tmp = File(repo.cacheDir, "preview_${System.nanoTime()}.$ext")
+        ApkArchiveEngine.extractArchiveEntry(File(archivePath), entryPath, tmp)
+        val (w, h) = if (kind == AssetPreviewKind.IMAGE) {
+          val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+          BitmapFactory.decodeFile(tmp.absolutePath, opts)
+          opts.outWidth.coerceAtLeast(0) to opts.outHeight.coerceAtLeast(0)
+        } else 0 to 0
+        _uiState.update {
+          it.copy(
+            assetPreview = AssetPreviewState(
+              title = entryPath,
+              kind = kind,
+              tempFilePath = tmp.absolutePath,
+              sizeBytes = tmp.length(),
+              imageWidth = w,
+              imageHeight = h,
+            )
+          )
+        }
+      }.onFailure { e ->
+        postMessage(str(R.string.msg_asset_preview_error, e.message.orEmpty()))
+      }
+    }
+  }
+
+  fun closeAssetPreview() {
+    val curr = _uiState.value.assetPreview
+    if (curr != null && curr.tempFilePath.startsWith(repo.cacheDir.absolutePath)) {
+      runCatching { File(curr.tempFilePath).delete() }
+    }
+    _uiState.update { it.copy(assetPreview = null) }
+  }
+
+  // --- Split APK Bundle Merger & ZipAlign ---
+
+  fun mergeSplitBundle(bundleFile: File) {
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update { it.copy(isBusy = true) }
+      runCatching {
+        val outApk = File(repo.exportsDir, "${bundleFile.nameWithoutExtension}_merged.apk")
+        val count = ApkArchiveEngine.mergeSplitApkBundle(
+          bundleFile = bundleFile,
+          outputApk = outApk,
+          workRoot = repo.cacheDir,
+        )
+        refreshBothPanes()
+        postMessage(str(R.string.msg_split_merged, count, outApk.name))
+        inspectApk(outApk)
+      }.onFailure { e ->
+        postMessage(str(R.string.msg_split_merge_error, e.message.orEmpty()))
+      }
+      _uiState.update { it.copy(isBusy = false) }
+    }
+  }
+
+  fun zipAlignCurrentTargetApk() {
+    val apkPath = _uiState.value.signerApkPath ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update { it.copy(isSigning = true) }
+      runCatching {
+        val input = File(apkPath)
+        val out = File(repo.exportsDir, "${input.nameWithoutExtension.removeSuffix("_aligned")}_aligned.apk")
+        val report = ApkArchiveEngine.zipAlignApk(input, out)
+        val sig = ApkArchiveEngine.verifyApkSignature(out)
+        refreshBothPanes()
+        _uiState.update {
+          it.copy(
+            isSigning = false,
+            signerApkPath = out.absolutePath,
+            signerZipAlign = report,
+            signerVerification = sig,
+          )
+        }
+        postMessage(str(R.string.msg_zipalign_done, out.name))
+      }.onFailure { e ->
+        _uiState.update { it.copy(isSigning = false) }
+        postMessage(str(R.string.msg_zipalign_error, e.message.orEmpty()))
       }
     }
   }
@@ -699,12 +840,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun openArchiveTextEntry(archivePath: String, entryPath: String) {
     viewModelScope.launch(Dispatchers.IO) {
       val raw = ApkArchiveEngine.readArchiveEntryBytes(File(archivePath), entryPath)
-      val decoded = if (entryPath.endsWith(".xml", true) && AxmlDecoder.isBinaryXml(raw)) {
+      val isBinaryXml = entryPath.endsWith(".xml", true) && AxmlDecoder.isBinaryXml(raw)
+      val decoded = if (isBinaryXml) {
         AxmlDecoder.decode(raw)
       } else {
         String(raw, StandardCharsets.UTF_8)
       }
-      val isBinaryXml = entryPath.endsWith(".xml", true) && AxmlDecoder.isBinaryXml(raw)
       _uiState.update {
         it.copy(
           textEditor = TextEditorModalState(
@@ -714,7 +855,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             filePath = null,
             archivePath = archivePath,
             archiveEntryPath = entryPath,
-            isReadOnly = isBinaryXml,
+            isReadOnly = false,
+            isBinaryXml = isBinaryXml,
+            originalBinaryBytes = if (isBinaryXml) raw else null,
           )
         )
       }
@@ -741,14 +884,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           postMessage(str(R.string.msg_saved_file, editor.title))
         } else if (editor.archivePath != null && editor.archiveEntryPath != null) {
           val arch = File(editor.archivePath)
+          val bytesToWrite = if (editor.isBinaryXml) {
+            AxmlDecoder.encode(editor.content, editor.originalBinaryBytes)
+          } else {
+            editor.content.toByteArray(StandardCharsets.UTF_8)
+          }
           ApkArchiveEngine.replaceOrAddEntries(
             sourceArchive = arch,
             outputArchive = arch,
-            replacements = mapOf(editor.archiveEntryPath to editor.content.toByteArray(StandardCharsets.UTF_8)),
+            replacements = mapOf(editor.archiveEntryPath to bytesToWrite),
             stripSignatures = arch.extension.equals("apk", true),
           )
           refreshBothPanes()
-          postMessage(str(R.string.msg_saved_in_archive_resign, arch.name))
+          postMessage(
+            if (editor.isBinaryXml) str(R.string.msg_axml_recompiled_saved, editor.archiveEntryPath, arch.name)
+            else str(R.string.msg_saved_in_archive_resign, arch.name)
+          )
         }
         _uiState.update { it.copy(textEditor = null) }
       }.onFailure { e ->
@@ -841,6 +992,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       activeDecompilerSession = session
       val classes = session.listClasses()
 
+      activeMappingKey = _uiState.value.dexEditor?.targetDisplayName ?: dexEntryName
+      activeMappings = MappingStore.load(repo.mappingsDir, activeMappingKey)
+      val mappingCount = MappingStore.totalSymbolCount(activeMappings)
+      val mappingText = if (mappingCount > 0) MappingStore.formatMappingText(activeMappings) else ""
+
       _uiState.update { state ->
         state.copy(
           dexEditor = state.dexEditor?.copy(
@@ -850,14 +1006,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             currentPackagePath = "",
             showClassBrowser = true,
             searchQuery = "",
+            referenceHits = emptyList(),
+            isSearchingReferences = false,
             isLoadingIndex = false,
             selectedClass = null,
             javaCode = "",
             originalJavaCode = "",
             smaliCode = "",
+            originalSmaliCode = "",
             isDirty = false,
+            isSmaliDirty = false,
             undoStack = emptyList(),
             redoStack = emptyList(),
+            mappingCount = mappingCount,
+            mappingSummaryText = mappingText,
           )
         )
       }
@@ -927,7 +1089,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       state.copy(
         dexEditor = ed.copy(
           javaCode = ed.originalJavaCode,
+          smaliCode = ed.originalSmaliCode,
           isDirty = false,
+          isSmaliDirty = false,
           undoStack = emptyList(),
           redoStack = emptyList(),
           showClassBrowser = true,
@@ -958,15 +1122,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           )
         )
       }
-      val javaCode = runCatching { session.decompileClassToJava(cls.fullName) }
+      val rawJavaCode = runCatching { session.decompileClassToJava(cls.fullName) }
         .getOrElse { "// Error descompilando: ${it.message}" }
+      val mappedJavaCode = MappingStore.applyMappingsToJava(
+        fullClassName = cls.fullName,
+        simpleClassName = cls.simpleName,
+        javaSource = rawJavaCode,
+        mappings = activeMappings,
+      )
 
       _uiState.update { state ->
         state.copy(
           dexEditor = state.dexEditor?.copy(
-            javaCode = javaCode,
-            originalJavaCode = javaCode,
-            isDirty = false,
+            javaCode = mappedJavaCode,
+            originalJavaCode = rawJavaCode,
+            isDirty = mappedJavaCode != rawJavaCode,
+            isSmaliDirty = false,
+            smaliCode = "",
+            originalSmaliCode = "",
             isDecompiling = false,
             undoStack = emptyList(),
             redoStack = emptyList(),
@@ -976,15 +1149,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun selectDexClassByName(fullClassName: String) {
+    val ed = _uiState.value.dexEditor ?: return
+    val target = ed.classes.firstOrNull { it.fullName == fullClassName }
+      ?: ed.classes.firstOrNull { it.fullName == fullClassName.substringBefore('$') }
+    if (target != null) {
+      dismissUsagesDialog()
+      selectDexClass(target)
+    }
+  }
+
   fun setDexSearchQuery(query: String) {
     _uiState.update { state ->
       state.copy(dexEditor = state.dexEditor?.copy(searchQuery = query))
+    }
+    val scope = _uiState.value.dexEditor?.searchScope
+    if (scope == DexSearchScope.STRINGS || scope == DexSearchScope.USAGES) {
+      scheduleReferenceSearch(query, scope)
     }
   }
 
   fun setDexSearchScope(scope: DexSearchScope) {
     _uiState.update { state ->
-      state.copy(dexEditor = state.dexEditor?.copy(searchScope = scope))
+      state.copy(dexEditor = state.dexEditor?.copy(searchScope = scope, referenceHits = emptyList()))
+    }
+    if (scope == DexSearchScope.STRINGS || scope == DexSearchScope.USAGES) {
+      val q = _uiState.value.dexEditor?.searchQuery.orEmpty()
+      scheduleReferenceSearch(q, scope)
+    }
+  }
+
+  private fun scheduleReferenceSearch(query: String, scope: DexSearchScope) {
+    refSearchJob?.cancel()
+    val trimmed = query.trim()
+    if (trimmed.length < 2) {
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(referenceHits = emptyList(), isSearchingReferences = false))
+      }
+      return
+    }
+    val session = activeDecompilerSession ?: return
+    refSearchJob = viewModelScope.launch(Dispatchers.IO) {
+      delay(220L)
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(isSearchingReferences = true))
+      }
+      val hits = runCatching {
+        if (scope == DexSearchScope.STRINGS) session.searchStrings(trimmed)
+        else session.findUsages(trimmed)
+      }.getOrDefault(emptyList())
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(referenceHits = hits, isSearchingReferences = false))
+      }
+    }
+  }
+
+  fun findUsagesOfSymbol(symbol: String) {
+    val q = symbol.trim()
+    if (q.isEmpty()) return
+    val session = activeDecompilerSession ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(activeUsagesQuery = q, activeUsagesHits = emptyList(), isSearchingReferences = true))
+      }
+      val hits = runCatching { session.findUsages(q) }.getOrDefault(emptyList())
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(activeUsagesHits = hits, isSearchingReferences = false))
+      }
+    }
+  }
+
+  fun dismissUsagesDialog() {
+    _uiState.update { state ->
+      state.copy(dexEditor = state.dexEditor?.copy(activeUsagesQuery = null, activeUsagesHits = emptyList()))
+    }
+  }
+
+  fun requestJumpToLine(line: Int) {
+    _uiState.update { state ->
+      state.copy(dexEditor = state.dexEditor?.copy(jumpToLineRequest = line.coerceAtLeast(1) to System.nanoTime()))
+    }
+  }
+
+  fun clearJumpToLineRequest() {
+    _uiState.update { state ->
+      state.copy(dexEditor = state.dexEditor?.copy(jumpToLineRequest = null))
     }
   }
 
@@ -1003,7 +1252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           _uiState.update { state ->
             val curr = state.dexEditor ?: return@update state
             if (curr.selectedClass?.fullName != cls.fullName) return@update state
-            state.copy(dexEditor = curr.copy(smaliCode = smaliCode))
+            state.copy(dexEditor = curr.copy(smaliCode = smaliCode, originalSmaliCode = smaliCode, isSmaliDirty = false))
           }
         }
       }
@@ -1013,6 +1262,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun updateJavaEditorCode(newCode: String) {
     _uiState.update { state ->
       val ed = state.dexEditor ?: return@update state
+      if (ed.decompilerMode == DecompilerMode.SMALI_INFO) {
+        if (newCode == ed.smaliCode) return@update state
+        return@update state.copy(
+          dexEditor = ed.copy(
+            smaliCode = newCode,
+            isSmaliDirty = newCode != ed.originalSmaliCode,
+          )
+        )
+      }
       if (newCode == ed.javaCode) return@update state
       val nextUndo = (ed.undoStack + ed.javaCode).takeLast(30)
       state.copy(
@@ -1274,14 +1532,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         suggestions = ready.suggestions,
         enclosingClassSimpleName = ed.selectedClass?.simpleName,
       )
+      val updatedMappings = ed.selectedClass?.let { cls ->
+        runCatching {
+          MappingStore.recordSuggestions(
+            storageDir = repo.mappingsDir,
+            targetKey = activeMappingKey.ifBlank { ed.targetDisplayName },
+            fullClassName = cls.fullName,
+            simpleClassName = cls.simpleName,
+            suggestions = ready.suggestions,
+          )
+        }.getOrNull()
+      }
+      if (updatedMappings != null) {
+        activeMappings = updatedMappings
+      }
+      val newMappingCount = MappingStore.totalSymbolCount(activeMappings)
+      val newMappingText = if (newMappingCount > 0) MappingStore.formatMappingText(activeMappings) else ""
+
       withContext(Dispatchers.Main) {
         updateJavaEditorCode(renamed)
         _uiState.update { state ->
           state.copy(
-            dexEditor = state.dexEditor?.copy(deobfuscationState = DeobfuscationUiState.Idle)
+            dexEditor = state.dexEditor?.copy(
+              deobfuscationState = DeobfuscationUiState.Idle,
+              mappingCount = newMappingCount,
+              mappingSummaryText = newMappingText,
+            )
           )
         }
         postMessage(str(R.string.msg_deobf_applied, selectedCount))
+      }
+    }
+  }
+
+  fun importMappingText(rawText: String) {
+    val ed = _uiState.value.dexEditor ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      val parsed = MappingStore.parseMappingText(rawText)
+      activeMappings = parsed
+      val key = activeMappingKey.ifBlank { ed.targetDisplayName }
+      MappingStore.save(repo.mappingsDir, key, parsed)
+      val count = MappingStore.totalSymbolCount(parsed)
+      val formatted = if (count > 0) MappingStore.formatMappingText(parsed) else ""
+      _uiState.update { state ->
+        val curr = state.dexEditor ?: return@update state
+        val sel = curr.selectedClass
+        val refreshedJava = if (sel != null) {
+          MappingStore.applyMappingsToJava(sel.fullName, sel.simpleName, curr.originalJavaCode, parsed)
+        } else curr.javaCode
+        state.copy(
+          dexEditor = curr.copy(
+            mappingCount = count,
+            mappingSummaryText = formatted,
+            javaCode = refreshedJava,
+            isDirty = refreshedJava != curr.originalJavaCode,
+          )
+        )
+      }
+      postMessage(str(R.string.msg_mapping_imported, count))
+    }
+  }
+
+  fun importMappingFromUri(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val rawText = getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+          stream.bufferedReader().readText()
+        } ?: throw IllegalStateException("Empty mapping file")
+        importMappingText(rawText)
+      } catch (e: Throwable) {
+        postMessage(e.message ?: str(R.string.msg_mapping_invalid))
+      }
+    }
+  }
+
+  fun exportCurrentMapping() {
+    val ed = _uiState.value.dexEditor ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      val key = activeMappingKey.ifBlank { ed.targetDisplayName }.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+      val outFile = File(repo.exportsDir, "${key}_mapping.txt")
+      outFile.writeText(MappingStore.formatMappingText(activeMappings), StandardCharsets.UTF_8)
+      refreshBothPanes()
+      postMessage(str(R.string.msg_mapping_exported, outFile.name))
+    }
+  }
+
+  fun clearCurrentMapping() {
+    val ed = _uiState.value.dexEditor ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      activeMappings = linkedMapOf()
+      val key = activeMappingKey.ifBlank { ed.targetDisplayName }
+      MappingStore.save(repo.mappingsDir, key, activeMappings)
+      _uiState.update { state ->
+        state.copy(dexEditor = state.dexEditor?.copy(mappingCount = 0, mappingSummaryText = ""))
+      }
+      postMessage(str(R.string.msg_mapping_cleared))
+    }
+  }
+
+  fun revertPatchedClass(fullClassName: String) {
+    val session = activeDecompilerSession ?: return
+    val snapshot = originalClassSnapshots[fullClassName] ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        session.restoreClassDefs(fullClassName, snapshot)
+        originalClassSnapshots.remove(fullClassName)
+        val refreshedJava = if (_uiState.value.dexEditor?.selectedClass?.fullName == fullClassName) {
+          runCatching { session.decompileClassToJava(fullClassName) }.getOrDefault("")
+        } else null
+        val refreshedSmali = if (_uiState.value.dexEditor?.selectedClass?.fullName == fullClassName) {
+          runCatching { session.disassembleClassSummary(fullClassName) }.getOrDefault("")
+        } else null
+
+        _uiState.update { state ->
+          val curr = state.dexEditor ?: return@update state
+          val nextPatched = curr.patchedClassNames - fullClassName
+          val nextHistory = curr.patchHistory.filterNot { it.classFullName == fullClassName }
+          state.copy(
+            dexEditor = curr.copy(
+              patchedClassNames = nextPatched,
+              patchHistory = nextHistory,
+              hasUncommittedDexChanges = nextPatched.isNotEmpty(),
+              javaCode = refreshedJava ?: curr.javaCode,
+              originalJavaCode = refreshedJava ?: curr.originalJavaCode,
+              smaliCode = refreshedSmali ?: curr.smaliCode,
+              originalSmaliCode = refreshedSmali ?: curr.originalSmaliCode,
+              isDirty = if (refreshedJava != null) false else curr.isDirty,
+              isSmaliDirty = if (refreshedSmali != null) false else curr.isSmaliDirty,
+            )
+          )
+        }
+        postMessage(str(R.string.msg_class_reverted, fullClassName.substringAfterLast('.')))
+      }.onFailure { e ->
+        postMessage(str(R.string.msg_revert_error, e.message.orEmpty()))
       }
     }
   }
@@ -1301,6 +1684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun compileEditedJavaToDex(returnToBrowserOnSuccess: Boolean = false) {
     val ed = _uiState.value.dexEditor ?: return
     val cls = ed.selectedClass ?: return
+    val isSmaliMode = ed.decompilerMode == DecompilerMode.SMALI_INFO
     viewModelScope.launch(Dispatchers.IO) {
       _uiState.update { state ->
         state.copy(dexEditor = state.dexEditor?.copy(isCompiling = true))
@@ -1309,43 +1693,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       try {
         siblingDexExtractionJob?.join()
         val targetDex = File(ed.targetFilePath)
-        val siblings = activeDexWorkingFiles.values.filter { it.absolutePath != targetDex.absolutePath }
-        val result = JavaToDexCompiler.compileJavaAndPatchDex(
-          workRoot = repo.cacheDir,
-          targetDexFile = targetDex,
-          siblingDexFiles = siblings,
-          fullClassName = cls.fullName,
-          javaSource = ed.javaCode,
-        )
+
+        // Capture original ClassDef snapshot before first patch for single-class revert.
+        if (!originalClassSnapshots.containsKey(cls.fullName)) {
+          activeDecompilerSession?.captureClassDefs(cls.fullName)?.takeIf { it.isNotEmpty() }?.let {
+            originalClassSnapshots[cls.fullName] = it
+          }
+        }
+
+        val result = if (isSmaliMode) {
+          SmaliCompiler.assembleSmaliAndPatchDex(
+            workRoot = repo.cacheDir,
+            targetDexFile = targetDex,
+            fullClassName = cls.fullName,
+            smaliSource = ed.smaliCode,
+          )
+        } else {
+          val siblings = activeDexWorkingFiles.values.filter { it.absolutePath != targetDex.absolutePath }
+          JavaToDexCompiler.compileJavaAndPatchDex(
+            workRoot = repo.cacheDir,
+            targetDexFile = targetDex,
+            siblingDexFiles = siblings,
+            fullClassName = cls.fullName,
+            javaSource = ed.javaCode,
+          )
+        }
 
         if (result.success) {
           modifiedDexEntries += ed.activeDexEntry
           runCatching {
             activeDecompilerSession?.reloadAfterPatch(cls.fullName)
           }
-          val updatedSmali = if (ed.decompilerMode == DecompilerMode.SMALI_INFO) {
-            runCatching {
-              activeDecompilerSession?.disassembleClassSummary(cls.fullName) ?: ed.smaliCode
-            }.getOrDefault(ed.smaliCode)
+          val updatedSmali = if (isSmaliMode) {
+            ed.smaliCode
           } else {
             ""
           }
+          val updatedJava = if (isSmaliMode) {
+            runCatching {
+              activeDecompilerSession?.decompileClassToJava(cls.fullName) ?: ed.javaCode
+            }.getOrDefault(ed.javaCode)
+          } else {
+            ed.javaCode
+          }
+
+          val historyEntry = PatchHistoryEntry(
+            classFullName = cls.fullName,
+            dexEntryName = ed.activeDexEntry,
+            mode = ed.decompilerMode,
+            timestampMillis = System.currentTimeMillis(),
+          )
 
           _uiState.update { state ->
+            val curr = state.dexEditor ?: return@update state
+            val nextHistory = curr.patchHistory.filterNot { it.classFullName == cls.fullName } + historyEntry
             state.copy(
-              dexEditor = state.dexEditor?.copy(
+              dexEditor = curr.copy(
                 isCompiling = false,
                 isDirty = false,
-                originalJavaCode = ed.javaCode,
+                isSmaliDirty = false,
+                javaCode = updatedJava,
+                originalJavaCode = updatedJava,
                 smaliCode = updatedSmali,
+                originalSmaliCode = updatedSmali,
                 lastCompileResult = result,
                 hasUncommittedDexChanges = true,
-                patchedClassNames = state.dexEditor.patchedClassNames + cls.fullName,
-                showClassBrowser = if (returnToBrowserOnSuccess) true else state.dexEditor.showClassBrowser,
+                patchedClassNames = curr.patchedClassNames + cls.fullName,
+                patchHistory = nextHistory,
+                showClassBrowser = if (returnToBrowserOnSuccess) true else curr.showClassBrowser,
               )
             )
           }
-          postMessage(str(R.string.msg_java_compiled_patched, ed.activeDexEntry))
+          postMessage(
+            if (isSmaliMode) str(R.string.msg_smali_assembled_patched, ed.activeDexEntry)
+            else str(R.string.msg_java_compiled_patched, ed.activeDexEntry)
+          )
         } else {
           _uiState.update { state ->
             state.copy(
@@ -1400,17 +1822,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       try {
         val targetDex = File(ed.targetFilePath)
 
-        // Step 1: If there are uncompiled Java edits, compile Java -> DEX automatically first
-        if (ed.isDirty && ed.selectedClass != null) {
+        // Step 1: If there are uncompiled Java or Smali edits, compile/assemble -> DEX automatically first
+        val hasPendingEdits = (ed.isDirty || ed.isSmaliDirty) && ed.selectedClass != null
+        if (hasPendingEdits) {
+          val cls = ed.selectedClass!!
           siblingDexExtractionJob?.join()
-          val siblings = activeDexWorkingFiles.values.filter { it.absolutePath != targetDex.absolutePath }
-          val compileRes = JavaToDexCompiler.compileJavaAndPatchDex(
-            workRoot = repo.cacheDir,
-            targetDexFile = targetDex,
-            siblingDexFiles = siblings,
-            fullClassName = ed.selectedClass.fullName,
-            javaSource = ed.javaCode,
-          )
+          if (!originalClassSnapshots.containsKey(cls.fullName)) {
+            activeDecompilerSession?.captureClassDefs(cls.fullName)?.takeIf { it.isNotEmpty() }?.let {
+              originalClassSnapshots[cls.fullName] = it
+            }
+          }
+          val compileRes = if (ed.decompilerMode == DecompilerMode.SMALI_INFO && ed.isSmaliDirty) {
+            SmaliCompiler.assembleSmaliAndPatchDex(
+              workRoot = repo.cacheDir,
+              targetDexFile = targetDex,
+              fullClassName = cls.fullName,
+              smaliSource = ed.smaliCode,
+            )
+          } else {
+            val siblings = activeDexWorkingFiles.values.filter { it.absolutePath != targetDex.absolutePath }
+            JavaToDexCompiler.compileJavaAndPatchDex(
+              workRoot = repo.cacheDir,
+              targetDexFile = targetDex,
+              siblingDexFiles = siblings,
+              fullClassName = cls.fullName,
+              javaSource = ed.javaCode,
+            )
+          }
           if (!compileRes.success) {
             _uiState.update { state ->
               state.copy(
@@ -1425,7 +1863,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           }
           modifiedDexEntries += ed.activeDexEntry
           runCatching {
-            activeDecompilerSession?.reloadAfterPatch(ed.selectedClass.fullName)
+            activeDecompilerSession?.reloadAfterPatch(cls.fullName)
+          }
+          val historyEntry = PatchHistoryEntry(
+            classFullName = cls.fullName,
+            dexEntryName = ed.activeDexEntry,
+            mode = if (ed.decompilerMode == DecompilerMode.SMALI_INFO && ed.isSmaliDirty) DecompilerMode.SMALI_INFO else DecompilerMode.JAVA,
+            timestampMillis = System.currentTimeMillis(),
+          )
+          _uiState.update { state ->
+            val curr = state.dexEditor ?: return@update state
+            state.copy(
+              dexEditor = curr.copy(
+                isDirty = false,
+                isSmaliDirty = false,
+                originalJavaCode = curr.javaCode,
+                originalSmaliCode = curr.smaliCode,
+                patchedClassNames = curr.patchedClassNames + cls.fullName,
+                patchHistory = curr.patchHistory.filterNot { it.classFullName == cls.fullName } + historyEntry,
+                lastCompileResult = compileRes,
+              )
+            )
           }
         }
 
@@ -1545,12 +2003,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     deobfuscationJob = null
     siblingDexExtractionJob?.cancel()
     siblingDexExtractionJob = null
+    refSearchJob?.cancel()
+    refSearchJob = null
     activeDecompilerSession?.close()
     activeDecompilerSession = null
     activeDexWorkingDir?.deleteRecursively()
     activeDexWorkingDir = null
     activeDexWorkingFiles.clear()
     modifiedDexEntries.clear()
+    originalClassSnapshots.clear()
+    activeMappings = linkedMapOf()
+    activeMappingKey = ""
   }
 
   // --- Signer Studio ---
@@ -1566,10 +2029,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun pickApkForSigner(apkFile: File) {
     viewModelScope.launch(Dispatchers.IO) {
       val report = ApkArchiveEngine.verifyApkSignature(apkFile)
+      val align = ApkArchiveEngine.verifyZipAlignment(apkFile)
       _uiState.update {
         it.copy(
           signerApkPath = apkFile.absolutePath,
           signerVerification = report,
+          signerZipAlign = align,
         )
       }
     }
@@ -1663,12 +2128,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           enableV3 = _uiState.value.signV3,
         )
         val verification = ApkArchiveEngine.verifyApkSignature(outFile)
+        val align = ApkArchiveEngine.verifyZipAlignment(outFile)
         refreshBothPanes()
         _uiState.update {
           it.copy(
             isSigning = false,
             signerApkPath = outFile.absolutePath,
             signerVerification = verification,
+            signerZipAlign = align,
           )
         }
         postMessage(str(R.string.msg_apk_signed_exports, outFile.name))

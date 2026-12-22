@@ -177,6 +177,7 @@ object AiDeobfuscationEngine {
     javaSource: String,
     languageTag: String,
     useFastModel: Boolean = false,
+    relatedClassContext: String = "",
     onProgress: (DeobfuscationProgress) -> Unit = {},
   ): DeobfuscationPlan {
     // Phase 1: Compact Java context & extract obfuscated symbol candidates locally (~2-10ms).
@@ -242,6 +243,10 @@ object AiDeobfuscationEngine {
       appendLine("- 'summary' & 'reason' in $explanationLanguage (max 8 words per reason).")
       appendLine("- 'suggestedName' valid unique Java identifier (no keywords, no SDK overrides like onCreate/toString/equals/hashCode/run).")
       appendLine("- Prioritize these detected candidates: $candidateHints")
+      if (relatedClassContext.isNotBlank()) {
+        appendLine("Cross-class context (stay consistent with these names):")
+        appendLine(relatedClassContext.take(1_800))
+      }
       appendLine("Class: $fullClassName")
       appendLine("```java")
       appendLine(prepared.compactCode)

@@ -36,10 +36,14 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Difference
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.FindReplace
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -62,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,20 +74,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.engine.JavaSymbolRenamer
 import com.example.model.CompilePatchResult
 import com.example.model.DecompilerMode
 import com.example.model.DeobfuscationPhase
@@ -100,6 +109,7 @@ import com.example.ui.theme.SyntaxColors
 fun JavaCodeEditorScreen(
   state: DexEditorState,
   onSelectClass: (DexClassInfo) -> Unit,
+  onSelectClassByName: (String) -> Unit = {},
   onOpenPackageFolder: (String) -> Unit,
   onNavigateUpFolder: () -> Unit,
   onOpenClassBrowser: () -> Unit,
@@ -109,6 +119,15 @@ fun JavaCodeEditorScreen(
   onSwitchDexEntry: (String) -> Unit,
   onSearchQueryChange: (String) -> Unit,
   onSearchScopeChange: (DexSearchScope) -> Unit,
+  onFindUsages: (String) -> Unit = {},
+  onDismissUsages: () -> Unit = {},
+  onJumpToLine: (Int) -> Unit = {},
+  onClearJumpToLine: () -> Unit = {},
+  onImportMappingFile: () -> Unit = {},
+  onImportMappingText: (String) -> Unit = {},
+  onExportMapping: () -> Unit = {},
+  onClearMapping: () -> Unit = {},
+  onRevertPatchedClass: (String) -> Unit = {},
   onModeChange: (DecompilerMode) -> Unit,
   onCodeChange: (String) -> Unit,
   onUndo: () -> Unit,
@@ -133,9 +152,15 @@ fun JavaCodeEditorScreen(
   var showBuildLogs by remember { mutableStateOf(false) }
   var showConfirmSaveDialog by remember { mutableStateOf(false) }
   var showUnsavedReturnDialog by remember { mutableStateOf(false) }
+  var showDiffDialog by remember { mutableStateOf(false) }
+  var showPatchHistoryDialog by remember { mutableStateOf(false) }
+  var showMappingDialog by remember { mutableStateOf(false) }
+  var deobfDiffPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+  val isActiveDirty = state.isDirty || state.isSmaliDirty
 
   val requestReturnToExplorer = {
-    if (state.isDirty) {
+    if (isActiveDirty) {
       showUnsavedReturnDialog = true
     } else {
       onOpenClassBrowser()
@@ -162,6 +187,9 @@ fun JavaCodeEditorScreen(
             onSwitchDexEntry = onSwitchDexEntry,
             onSearchQueryChange = onSearchQueryChange,
             onSearchScopeChange = onSearchScopeChange,
+            onSelectReferenceHit = { hit -> onSelectClassByName(hit.ownerClassFullName) },
+            onOpenMappingManager = { showMappingDialog = true },
+            onOpenPatchHistory = { showPatchHistoryDialog = true },
             onReturnToOpenClass = onReturnToCodeEditor,
             onRequestSaveAndSign = { showConfirmSaveDialog = true },
             onCloseEditor = onClose,
@@ -198,8 +226,11 @@ fun JavaCodeEditorScreen(
                 Column(modifier = Modifier.weight(1f)) {
                   Text(
                     text = buildString {
-                      append(state.selectedClass?.let { "${it.simpleName}.java" } ?: state.targetDisplayName)
-                      if (state.isDirty) append(" *")
+                      val ext = if (state.decompilerMode == DecompilerMode.SMALI_INFO) ".smali" else ".java"
+                      append(state.selectedClass?.let { "${it.simpleName}$ext" } ?: state.targetDisplayName)
+                      if (if (state.decompilerMode == DecompilerMode.SMALI_INFO) state.isSmaliDirty else state.isDirty) {
+                        append(" *")
+                      }
                     },
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
@@ -300,9 +331,10 @@ fun JavaCodeEditorScreen(
                   Text(stringResource(R.string.btn_deobfuscate_ai), style = MaterialTheme.typography.labelLarge)
                 }
 
+                val isSmaliMode = state.decompilerMode == DecompilerMode.SMALI_INFO
                 Button(
                   onClick = onCompileToDex,
-                  enabled = !state.isCompiling && state.selectedClass != null && state.decompilerMode == DecompilerMode.JAVA,
+                  enabled = !state.isCompiling && state.selectedClass != null,
                   colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.secondary,
                     contentColor = MaterialTheme.colorScheme.onSecondary,
@@ -316,7 +348,66 @@ fun JavaCodeEditorScreen(
                     Icon(Icons.Default.Build, null, modifier = Modifier.size(16.dp))
                   }
                   Spacer(Modifier.width(6.dp))
-                  Text(stringResource(R.string.btn_compile_to_dex), style = MaterialTheme.typography.labelLarge)
+                  Text(
+                    stringResource(if (isSmaliMode) R.string.btn_assemble_smali else R.string.btn_compile_to_dex),
+                    style = MaterialTheme.typography.labelLarge,
+                  )
+                }
+
+                OutlinedButton(
+                  onClick = { onFindUsages(state.selectedClass?.simpleName ?: "") },
+                  enabled = state.selectedClass != null,
+                  modifier = Modifier.height(36.dp).testTag("editor_find_usages_btn"),
+                  contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                  Icon(Icons.Default.FindInPage, null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text(stringResource(R.string.btn_usages), style = MaterialTheme.typography.labelLarge)
+                }
+
+                OutlinedButton(
+                  onClick = { showDiffDialog = true },
+                  enabled = state.selectedClass != null,
+                  modifier = Modifier.height(36.dp).testTag("editor_diff_btn"),
+                  contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                  Icon(Icons.Default.Difference, null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text(stringResource(R.string.btn_diff), style = MaterialTheme.typography.labelLarge)
+                }
+
+                OutlinedButton(
+                  onClick = { showPatchHistoryDialog = true },
+                  modifier = Modifier.height(36.dp).testTag("editor_history_btn"),
+                  contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                  Icon(Icons.Default.History, null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text(
+                    if (state.patchHistory.isNotEmpty()) {
+                      "${stringResource(R.string.btn_history)} (${state.patchHistory.size})"
+                    } else {
+                      stringResource(R.string.btn_history)
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                  )
+                }
+
+                OutlinedButton(
+                  onClick = { showMappingDialog = true },
+                  modifier = Modifier.height(36.dp).testTag("editor_mapping_btn"),
+                  contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                  Icon(Icons.Default.SwapHoriz, null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text(
+                    if (state.mappingCount > 0) {
+                      "${stringResource(R.string.btn_mapping)} (${state.mappingCount})"
+                    } else {
+                      stringResource(R.string.btn_mapping)
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                  )
                 }
 
                 Button(
@@ -367,8 +458,9 @@ fun JavaCodeEditorScreen(
                   )
                   TextButton(
                     onClick = {
-                      if (findText.isNotEmpty() && state.decompilerMode == DecompilerMode.JAVA) {
-                        onCodeChange(state.javaCode.replace(findText, replaceText))
+                      if (findText.isNotEmpty()) {
+                        val current = if (state.decompilerMode == DecompilerMode.SMALI_INFO) state.smaliCode else state.javaCode
+                        onCodeChange(current.replace(findText, replaceText))
                       }
                     },
                   ) {
@@ -395,9 +487,12 @@ fun JavaCodeEditorScreen(
                   patchedClassNames = state.patchedClassNames,
                   searchQuery = state.searchQuery,
                   searchScope = state.searchScope,
+                  referenceHits = state.referenceHits,
+                  isSearchingReferences = state.isSearchingReferences,
                   activeDexEntry = state.activeDexEntry,
                   onSearchChange = onSearchQueryChange,
                   onSearchScopeChange = onSearchScopeChange,
+                  onSelectReferenceHit = { hit -> onSelectClassByName(hit.ownerClassFullName) },
                   onOpenPackageFolder = onOpenPackageFolder,
                   onNavigateUpFolder = onNavigateUpFolder,
                   onSelectClass = onSelectClass,
@@ -449,7 +544,10 @@ fun JavaCodeEditorScreen(
                   }
                   JavaSyntaxCodeCanvas(
                     code = displayedText,
-                    readOnly = state.decompilerMode != DecompilerMode.JAVA,
+                    readOnly = false,
+                    isSmali = state.decompilerMode == DecompilerMode.SMALI_INFO,
+                    jumpToLineRequest = state.jumpToLineRequest,
+                    onJumpHandled = onClearJumpToLine,
                     onCodeChange = onCodeChange,
                     modifier = Modifier.fillMaxSize(),
                   )
@@ -464,6 +562,7 @@ fun JavaCodeEditorScreen(
               result = result,
               expanded = showBuildLogs,
               onToggleExpand = { showBuildLogs = !showBuildLogs },
+              onJumpToLine = onJumpToLine,
             )
           }
         }
@@ -511,7 +610,7 @@ fun JavaCodeEditorScreen(
         ConfirmApplyAndSignDialog(
           isApk = state.targetApkPath != null,
           apkName = state.targetDisplayName,
-          hasUncompiledEdits = state.isDirty,
+          hasUncompiledEdits = isActiveDirty,
           onDismiss = { showConfirmSaveDialog = false },
           onConfirm = { autoSign, overwriteOriginal, createBackup ->
             showConfirmSaveDialog = false
@@ -563,12 +662,75 @@ fun JavaCodeEditorScreen(
           onContinueWaiting = onContinueDeobfWaiting,
           onToggleSuggestion = onToggleDeobfSuggestion,
           onSetAllSelected = onSetAllDeobfSelected,
+          onPreviewDiff = { suggestions ->
+            val after = JavaSymbolRenamer.applyRenames(
+              javaSource = state.javaCode,
+              suggestions = suggestions,
+              enclosingClassSimpleName = state.selectedClass?.simpleName,
+            )
+            deobfDiffPreview = state.javaCode to after
+          },
           onApply = onApplyDeobfSuggestions,
           onRetry = { useFast ->
             if (useFast) onAnalyzeObfuscatedFast() else onAnalyzeObfuscated()
           },
           onRetryFast = onAnalyzeObfuscatedFast,
           onDismiss = onDismissDeobfDialog,
+        )
+      }
+
+      if (showDiffDialog) {
+        val isSmaliMode = state.decompilerMode == DecompilerMode.SMALI_INFO
+        val clsName = state.selectedClass?.simpleName ?: state.targetDisplayName
+        CodeDiffDialog(
+          title = stringResource(R.string.diff_dialog_title, clsName),
+          beforeCode = if (isSmaliMode) state.originalSmaliCode else state.originalJavaCode,
+          afterCode = if (isSmaliMode) state.smaliCode else state.javaCode,
+          onDismiss = { showDiffDialog = false },
+        )
+      }
+
+      deobfDiffPreview?.let { (before, after) ->
+        CodeDiffDialog(
+          title = stringResource(R.string.diff_deobf_preview_title),
+          beforeCode = before,
+          afterCode = after,
+          onDismiss = { deobfDiffPreview = null },
+        )
+      }
+
+      if (showPatchHistoryDialog) {
+        PatchHistoryDialog(
+          entries = state.patchHistory,
+          onOpenClass = onSelectClassByName,
+          onRevertClass = onRevertPatchedClass,
+          onDismiss = { showPatchHistoryDialog = false },
+        )
+      }
+
+      if (showMappingDialog) {
+        MappingManagerDialog(
+          mappingCount = state.mappingCount,
+          mappingText = state.mappingSummaryText,
+          onRequestImportFile = onImportMappingFile,
+          onImportPastedText = onImportMappingText,
+          onExportMapping = onExportMapping,
+          onClearMapping = onClearMapping,
+          onDismiss = { showMappingDialog = false },
+        )
+      }
+
+      state.activeUsagesQuery?.let { query ->
+        UsagesResultsDialog(
+          initialQuery = query,
+          hits = state.activeUsagesHits,
+          isLoading = state.isSearchingReferences,
+          onSearchQuery = onFindUsages,
+          onOpenHit = { hit ->
+            onDismissUsages()
+            onSelectClassByName(hit.ownerClassFullName)
+          },
+          onDismiss = onDismissUsages,
         )
       }
     }
@@ -579,17 +741,54 @@ fun JavaCodeEditorScreen(
 private fun JavaSyntaxCodeCanvas(
   code: String,
   readOnly: Boolean,
+  isSmali: Boolean = false,
+  jumpToLineRequest: Pair<Int, Long>? = null,
+  onJumpHandled: () -> Unit = {},
   onCodeChange: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val verticalScroll = rememberScrollState()
   val horizontalScroll = rememberScrollState()
+  val density = LocalDensity.current
+  val lineHeightSp = 20.sp
+  val lineHeightPx = with(density) { lineHeightSp.toPx() }
+
+  var fieldValue by remember {
+    mutableStateOf(TextFieldValue(text = code, selection = TextRange.Zero))
+  }
+
+  LaunchedEffect(code) {
+    if (fieldValue.text != code) {
+      val safeCursor = fieldValue.selection.start.coerceIn(0, code.length)
+      fieldValue = TextFieldValue(text = code, selection = TextRange(safeCursor))
+    }
+  }
+
+  LaunchedEffect(jumpToLineRequest) {
+    val req = jumpToLineRequest ?: return@LaunchedEffect
+    val targetLine = req.first.coerceAtLeast(1)
+    val lines = fieldValue.text.split('\n')
+    var offset = 0
+    for (i in 0 until (targetLine - 1).coerceAtMost(lines.size)) {
+      offset += lines[i].length + 1
+    }
+    offset = offset.coerceIn(0, fieldValue.text.length)
+    fieldValue = fieldValue.copy(selection = TextRange(offset))
+    val targetScrollY = ((targetLine - 3).coerceAtLeast(0) * lineHeightPx).toInt()
+    verticalScroll.animateScrollTo(targetScrollY.coerceAtMost(verticalScroll.maxValue))
+    onJumpHandled()
+  }
+
   val lineCount = remember(code) { code.count { it == '\n' } + 1 }
   val gutterText = remember(lineCount) {
     (1..lineCount).joinToString("\n")
   }
-  val visualTransformation = remember(readOnly) {
-    if (readOnly) VisualTransformation.None else JavaSyntaxVisualTransformation()
+  val visualTransformation = remember(readOnly, isSmali) {
+    when {
+      readOnly -> VisualTransformation.None
+      isSmali -> VisualTransformation.None
+      else -> JavaSyntaxVisualTransformation()
+    }
   }
 
   Row(
@@ -608,7 +807,7 @@ private fun JavaSyntaxCodeCanvas(
         style = TextStyle(
           fontFamily = JetBrainsMonoFamily,
           fontSize = 13.sp,
-          lineHeight = 20.sp,
+          lineHeight = lineHeightSp,
           color = SyntaxColors.LineNumber,
         ),
       )
@@ -622,13 +821,20 @@ private fun JavaSyntaxCodeCanvas(
         .padding(12.dp),
     ) {
       BasicTextField(
-        value = code,
-        onValueChange = { if (!readOnly) onCodeChange(it) },
+        value = fieldValue,
+        onValueChange = { next ->
+          if (readOnly) return@BasicTextField
+          val indented = applyAutoIndentOnEnter(fieldValue, next, isSmali)
+          fieldValue = indented
+          if (indented.text != code) {
+            onCodeChange(indented.text)
+          }
+        },
         readOnly = readOnly,
         textStyle = TextStyle(
           fontFamily = JetBrainsMonoFamily,
           fontSize = 13.sp,
-          lineHeight = 20.sp,
+          lineHeight = lineHeightSp,
           color = SyntaxColors.PlainText,
         ),
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -642,11 +848,37 @@ private fun JavaSyntaxCodeCanvas(
   }
 }
 
+private fun applyAutoIndentOnEnter(
+  previous: TextFieldValue,
+  next: TextFieldValue,
+  isSmali: Boolean,
+): TextFieldValue {
+  if (next.text.length != previous.text.length + 1) return next
+  val cursor = next.selection.start
+  if (cursor <= 0 || cursor > next.text.length) return next
+  if (next.text[cursor - 1] != '\n') return next
+
+  val beforeNewline = next.text.substring(0, cursor - 1)
+  val lineStart = beforeNewline.lastIndexOf('\n') + 1
+  val prevLine = beforeNewline.substring(lineStart)
+  val baseIndent = prevLine.takeWhile { it == ' ' || it == '\t' }
+  val extraIndent = if (!isSmali && prevLine.trimEnd().endsWith("{")) "    " else ""
+  val indent = baseIndent + extraIndent
+  if (indent.isEmpty()) return next
+
+  val updatedText = next.text.substring(0, cursor) + indent + next.text.substring(cursor)
+  return TextFieldValue(
+    text = updatedText,
+    selection = TextRange(cursor + indent.length),
+  )
+}
+
 @Composable
 private fun CompileStatusBanner(
   result: CompilePatchResult,
   expanded: Boolean,
   onToggleExpand: () -> Unit,
+  onJumpToLine: (Int) -> Unit = {},
 ) {
   Surface(
     color = if (result.success) {
@@ -662,7 +894,13 @@ private fun CompileStatusBanner(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
           .fillMaxWidth()
-          .clickable(onClick = onToggleExpand),
+          .clickable(onClick = {
+            val first = result.diagnostics.firstOrNull()
+            if (!result.success && first != null && first.line > 0 && !expanded) {
+              onJumpToLine(first.line)
+            }
+            onToggleExpand()
+          }),
       ) {
         Icon(
           imageVector = if (result.success) Icons.Default.CheckCircle else Icons.Default.Error,
@@ -712,6 +950,11 @@ private fun CompileStatusBanner(
               fontFamily = JetBrainsMonoFamily,
               style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.error,
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = diag.line > 0) { onJumpToLine(diag.line) }
+                .padding(vertical = 6.dp),
             )
           }
         }
@@ -926,6 +1169,7 @@ private fun ContextDeobfuscationDialog(
   onContinueWaiting: () -> Unit,
   onToggleSuggestion: (Int) -> Unit,
   onSetAllSelected: (Boolean) -> Unit,
+  onPreviewDiff: (List<DeobfuscationSuggestion>) -> Unit = {},
   onApply: () -> Unit,
   onRetry: (useFastModel: Boolean) -> Unit,
   onRetryFast: () -> Unit,
@@ -1238,14 +1482,25 @@ private fun ContextDeobfuscationDialog(
         is DeobfuscationUiState.Ready -> {
           val selectedCount = uiState.suggestions.count { it.selected }
           if (uiState.suggestions.isNotEmpty()) {
-            Button(
-              onClick = onApply,
-              enabled = selectedCount > 0,
-              modifier = Modifier
-                .heightIn(min = 48.dp)
-                .testTag("deobf_apply_btn"),
-            ) {
-              Text(stringResource(R.string.btn_apply_renames, selectedCount))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedButton(
+                onClick = { onPreviewDiff(uiState.suggestions) },
+                enabled = selectedCount > 0,
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("deobf_preview_diff_btn"),
+              ) {
+                Text(stringResource(R.string.btn_view_diff))
+              }
+              Button(
+                onClick = onApply,
+                enabled = selectedCount > 0,
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("deobf_apply_btn"),
+              ) {
+                Text(stringResource(R.string.btn_apply_renames, selectedCount))
+              }
             }
           }
         }

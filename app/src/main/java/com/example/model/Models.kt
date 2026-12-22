@@ -30,7 +30,16 @@ data class FileEntry(
     get() = !isDirectory && extension == "dex"
 
   val isZipLike: Boolean
-    get() = !isDirectory && extension in setOf("apk", "zip", "jar", "aar", "xapk")
+    get() = !isDirectory && extension in setOf("apk", "zip", "jar", "aar", "xapk", "apks", "apkm")
+
+  val isSplitBundle: Boolean
+    get() = !isDirectory && extension in setOf("xapk", "apks", "apkm")
+
+  val isImage: Boolean
+    get() = !isDirectory && extension in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+
+  val isFont: Boolean
+    get() = !isDirectory && extension in setOf("ttf", "otf")
 
   val isEditableText: Boolean
     get() = !isDirectory && extension in setOf(
@@ -64,13 +73,31 @@ data class DexClassInfo(
   val isInterface: Boolean,
   val isEnum: Boolean,
   val methodNames: List<String> = emptyList(),
+  val fieldNames: List<String> = emptyList(),
 )
 
 enum class DexSearchScope {
   ALL,
   CLASSES,
   METHODS,
+  FIELDS,
+  STRINGS,
+  USAGES,
 }
+
+enum class DexReferenceKind {
+  STRING,
+  METHOD_CALL,
+  FIELD_ACCESS,
+  TYPE_REF,
+}
+
+data class DexReferenceHit(
+  val ownerClassFullName: String,
+  val ownerMethodName: String,
+  val kind: DexReferenceKind,
+  val detail: String,
+)
 
 data class DexPackageNode(
   val packageName: String,
@@ -104,6 +131,20 @@ data class CompilePatchResult(
   val compiledClassesCount: Int = 0,
 )
 
+data class PatchHistoryEntry(
+  val classFullName: String,
+  val dexEntryName: String,
+  val mode: DecompilerMode,
+  val timestampMillis: Long,
+)
+
+data class ZipAlignReport(
+  val isAligned4Byte: Boolean,
+  val isNativeLibsAligned: Boolean,
+  val checkedStoredEntries: Int,
+  val unalignedEntries: List<String> = emptyList(),
+)
+
 data class SignatureReport(
   val isVerified: Boolean,
   val v1Verified: Boolean,
@@ -127,6 +168,7 @@ data class ApkMetadataSummary(
   val entryCount: Int,
   val decodedManifestXml: String,
   val signatureReport: SignatureReport,
+  val zipAlignReport: ZipAlignReport? = null,
 )
 
 data class KeystoreProfile(
@@ -190,6 +232,20 @@ sealed interface DeobfuscationUiState {
   ) : DeobfuscationUiState
 }
 
+enum class AssetPreviewKind {
+  IMAGE,
+  FONT,
+}
+
+data class AssetPreviewState(
+  val title: String,
+  val kind: AssetPreviewKind,
+  val tempFilePath: String,
+  val sizeBytes: Long,
+  val imageWidth: Int = 0,
+  val imageHeight: Int = 0,
+)
+
 data class DexEditorState(
   val targetFilePath: String,
   val targetApkPath: String?,
@@ -200,14 +256,19 @@ data class DexEditorState(
   val currentPackagePath: String = "",
   val showClassBrowser: Boolean = true,
   val patchedClassNames: Set<String> = emptySet(),
+  val patchHistory: List<PatchHistoryEntry> = emptyList(),
   val searchQuery: String = "",
   val searchScope: DexSearchScope = DexSearchScope.ALL,
+  val referenceHits: List<DexReferenceHit> = emptyList(),
+  val isSearchingReferences: Boolean = false,
   val selectedClass: DexClassInfo? = null,
   val decompilerMode: DecompilerMode = DecompilerMode.JAVA,
   val javaCode: String = "",
   val originalJavaCode: String = "",
   val smaliCode: String = "",
+  val originalSmaliCode: String = "",
   val isDirty: Boolean = false,
+  val isSmaliDirty: Boolean = false,
   val isLoadingIndex: Boolean = false,
   val isDecompiling: Boolean = false,
   val isCompiling: Boolean = false,
@@ -217,4 +278,9 @@ data class DexEditorState(
   val hasUncommittedDexChanges: Boolean = false,
   val lastSavedApkPath: String? = null,
   val deobfuscationState: DeobfuscationUiState = DeobfuscationUiState.Idle,
+  val mappingCount: Int = 0,
+  val mappingSummaryText: String = "",
+  val activeUsagesQuery: String? = null,
+  val activeUsagesHits: List<DexReferenceHit> = emptyList(),
+  val jumpToLineRequest: Pair<Int, Long>? = null,
 )

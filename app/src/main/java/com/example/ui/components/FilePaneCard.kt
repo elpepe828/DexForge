@@ -40,6 +40,9 @@ import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FontDownload
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Search
@@ -102,6 +105,7 @@ fun FilePaneCard(
   onRenameItem: (FileEntry, String) -> Unit,
   onOpenApkInDexEditor: (File) -> Unit,
   onOpenArchiveAsFolder: (File) -> Unit,
+  onMergeSplitBundle: (File) -> Unit = {},
   onSignApk: (File) -> Unit,
   onExportFile: (File) -> Unit,
   onShareFile: (File) -> Unit,
@@ -445,6 +449,7 @@ fun FilePaneCard(
               },
               onOpenApkInDexEditor = { onOpenApkInDexEditor(File(entry.path)) },
               onOpenArchiveAsFolder = { onOpenArchiveAsFolder(File(entry.path)) },
+              onMergeSplitBundle = { onMergeSplitBundle(File(entry.path)) },
               onSignApk = { onSignApk(File(entry.path)) },
               onExportFile = { onExportFile(File(entry.path)) },
               onShareFile = { onShareFile(File(entry.path)) },
@@ -521,6 +526,7 @@ private fun FileEntryRow(
   onToggleSelect: () -> Unit,
   onOpenApkInDexEditor: () -> Unit,
   onOpenArchiveAsFolder: () -> Unit,
+  onMergeSplitBundle: () -> Unit,
   onSignApk: () -> Unit,
   onExportFile: () -> Unit,
   onShareFile: () -> Unit,
@@ -532,8 +538,9 @@ private fun FileEntryRow(
 
   val iconTint = when {
     entry.isDirectory -> MaterialTheme.colorScheme.secondary
-    entry.isApk -> MaterialTheme.colorScheme.tertiary
+    entry.isApk || entry.isSplitBundle -> MaterialTheme.colorScheme.tertiary
     entry.isDex -> MaterialTheme.colorScheme.secondary
+    entry.isImage || entry.isFont -> MaterialTheme.colorScheme.tertiary
     entry.isEditableText -> MaterialTheme.colorScheme.primary
     else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
@@ -541,6 +548,9 @@ private fun FileEntryRow(
   val iconVector = when {
     entry.isDirectory -> Icons.Default.Folder
     entry.isApk -> Icons.Default.Android
+    entry.isSplitBundle -> Icons.Default.Merge
+    entry.isImage -> Icons.Default.Image
+    entry.isFont -> Icons.Default.FontDownload
     entry.isDex || entry.extension == "java" || entry.extension == "kt" -> Icons.Default.Code
     entry.isZipLike -> Icons.Default.Archive
     else -> Icons.Default.Description
@@ -646,6 +656,24 @@ private fun FileEntryRow(
               onClick = {
                 menuExpanded = false
                 onSignApk()
+              },
+            )
+          }
+          if (entry.isSplitBundle) {
+            DropdownMenuItem(
+              text = { Text(stringResource(R.string.action_merge_split_bundle)) },
+              leadingIcon = { Icon(Icons.Default.Merge, null) },
+              onClick = {
+                menuExpanded = false
+                onMergeSplitBundle()
+              },
+            )
+            DropdownMenuItem(
+              text = { Text(stringResource(R.string.action_explore_apk_content)) },
+              leadingIcon = { Icon(Icons.Default.Archive, null) },
+              onClick = {
+                menuExpanded = false
+                onOpenArchiveAsFolder()
               },
             )
           }

@@ -6,9 +6,11 @@ import com.example.model.ApkMetadataSummary
 import com.example.model.FileEntry
 import com.example.model.KeystoreProfile
 import com.example.model.SignatureReport
+import com.example.model.ZipAlignReport
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -356,6 +358,7 @@ object ApkArchiveEngine {
     val vName = AxmlDecoder.extractManifestField(decodedManifest, "versionName")
     val vCode = AxmlDecoder.extractManifestField(decodedManifest, "versionCode")
     val signature = verifyApkSignature(apkFile)
+    val alignReport = verifyZipAlignment(apkFile)
 
     return ApkMetadataSummary(
       apkFilePath = apkFile.absolutePath,
@@ -368,7 +371,350 @@ object ApkArchiveEngine {
       entryCount = entryCount,
       decodedManifestXml = decodedManifest,
       signatureReport = signature,
+      zipAlignReport = alignReport,
     )
+  }
+
+  /**
+   * Inspects local file header data offsets inside an APK/ZIP to verify 4-byte alignment
+   * for STORED entries and 4096-byte page alignment for uncompressed native (.so) libraries.
+   */
+  fun verifyZipAlignment(apkFile: File): ZipAlignReport {
+    return runCatching {
+      val unaligned = mutableListOf<String>()
+      var checked = 0
+      var aligned4 = true
+      var alignedNative = true
+
+      RandomAccessFile(apkFile, "r").use { raf ->
+        val fileLen = raf.length()
+        var pos = 0L
+        val header = ByteArray(30)
+        while (pos + 30L <= fileLen) {
+          raf.seek(pos)
+          raf.readFully(header)
+          val sig = readIntLE(header, 0)
+          if (sig != 0x04034B50) break
+
+          val flags = readShortLE(header, 6)
+          val method = readShortLE(header, 8)
+          val compressedSize = readIntLE(header, 18).toLong() and 0xFFFFFFFFL
+          val nameLen = readShortLE(header, 26)
+          val extraLen = readShortLE(header, 28)
+
+          val nameBytes = ByteArray(nameLen)
+          raf.readFully(nameBytes)
+          val name = String(nameBytes, Charsets.UTF_8)
+
+          val dataOffset = pos + 30L + nameLen.toLong() + extraLen.toLong()
+          if (method == ZipEntry.STORED && !name.endsWith("/")) {
+            checked++
+            val isSo = name.endsWith(".so", ignoreCase = true)
+            if ((dataOffset % 4L) != 0L) {
+              aligned4 = false
+              unaligned += name
+            }
+            if (isSo && (dataOffset % 4096L) != 0L) {
+              alignedNative = false
+              if (name !in unaligned) unaligned += "$name (4KB)"
+            }
+          }
+
+          // If data descriptor flag (bit 3) is set, fall back safely without breaking loop
+          if ((flags and 0x0008) != 0) {
+            break
+          }
+          pos = dataOffset + compressedSize
+        }
+      }
+
+      ZipAlignReport(
+        isAligned4Byte = aligned4,
+        isNativeLibsAligned = alignedNative,
+        checkedStoredEntries = checked,
+        unalignedEntries = unaligned.take(12),
+      )
+    }.getOrElse {
+      ZipAlignReport(
+        isAligned4Byte = false,
+        isNativeLibsAligned = false,
+        checkedStoredEntries = 0,
+        unalignedEntries = listOf(it.message ?: "Error leyendo cabeceras ZIP"),
+      )
+    }
+  }
+
+  /**
+   * Rewrites an APK/ZIP with aligned local-file data offsets: 4-byte aligned for STORED entries
+   * and 4096-byte page aligned for uncompressed .so native libraries.
+   * Strips stale v1 signatures because entry offsets change.
+   */
+  fun zipAlignApk(inputApk: File, outputApk: File): ZipAlignReport {
+    val tempOut = File(outputApk.parentFile, ".align_${System.nanoTime()}.apk")
+    val offsets = LinkedHashMap<String, Long>()
+    val entryMetas = mutableListOf<AlignedCentralEntry>()
+
+    try {
+      ZipFile(inputApk).use { zipIn ->
+        FileOutputStream(tempOut).buffered().use { out ->
+          var currentOffset = 0L
+          val enumEntries = zipIn.entries()
+          while (enumEntries.hasMoreElements()) {
+            val entry = enumEntries.nextElement()
+            if (entry.isDirectory || isSignatureArtifact(entry.name)) continue
+
+            val raw = zipIn.getInputStream(entry).use { it.readBytes() }
+            val storeUncompressed = shouldStoreUncompressed(entry.name) || entry.method == ZipEntry.STORED
+            val nameBytes = entry.name.toByteArray(Charsets.UTF_8)
+            val crc = CRC32().apply { update(raw) }.value
+
+            val payload: ByteArray
+            val method: Int
+            if (storeUncompressed) {
+              payload = raw
+              method = ZipEntry.STORED
+            } else {
+              val deflater = java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, true)
+              deflater.setInput(raw)
+              deflater.finish()
+              val baos = ByteArrayOutputStream(raw.size.coerceAtLeast(16))
+              val buf = ByteArray(8192)
+              while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                baos.write(buf, 0, n)
+              }
+              deflater.end()
+              payload = baos.toByteArray()
+              method = ZipEntry.DEFLATED
+            }
+
+            val alignment = when {
+              method != ZipEntry.STORED -> 0
+              entry.name.endsWith(".so", ignoreCase = true) -> 4096
+              else -> 4
+            }
+
+            val baseDataOffset = currentOffset + 30L + nameBytes.size.toLong()
+            val padLen = if (alignment > 0) {
+              val rem = (baseDataOffset % alignment.toLong()).toInt()
+              if (rem == 0) 0 else alignment - rem
+            } else {
+              0
+            }
+            val extra = if (padLen > 0) ByteArray(padLen) else ByteArray(0)
+
+            offsets[entry.name] = currentOffset
+            // Write Local File Header (LFH)
+            val lfh = ByteArrayOutputStream(30 + nameBytes.size + extra.size)
+            writeIntLE(lfh, 0x04034B50)
+            writeShortLE(lfh, 20) // version needed
+            writeShortLE(lfh, 0x0800) // UTF-8
+            writeShortLE(lfh, method)
+            writeShortLE(lfh, 0) // mod time
+            writeShortLE(lfh, 0) // mod date
+            writeIntLE(lfh, crc.toInt())
+            writeIntLE(lfh, payload.size)
+            writeIntLE(lfh, raw.size)
+            writeShortLE(lfh, nameBytes.size)
+            writeShortLE(lfh, extra.size)
+            lfh.write(nameBytes)
+            lfh.write(extra)
+            val lfhBytes = lfh.toByteArray()
+
+            out.write(lfhBytes)
+            out.write(payload)
+
+            entryMetas += AlignedCentralEntry(
+              nameBytes = nameBytes,
+              method = method,
+              crc = crc.toInt(),
+              compressedSize = payload.size,
+              uncompressedSize = raw.size,
+              localHeaderOffset = currentOffset,
+            )
+            currentOffset += lfhBytes.size.toLong() + payload.size.toLong()
+          }
+
+          val centralStart = currentOffset
+          var centralSize = 0L
+          for (meta in entryMetas) {
+            val cdh = ByteArrayOutputStream(46 + meta.nameBytes.size)
+            writeIntLE(cdh, 0x02014B50)
+            writeShortLE(cdh, 20) // version made by
+            writeShortLE(cdh, 20) // version needed
+            writeShortLE(cdh, 0x0800) // UTF-8
+            writeShortLE(cdh, meta.method)
+            writeShortLE(cdh, 0)
+            writeShortLE(cdh, 0)
+            writeIntLE(cdh, meta.crc)
+            writeIntLE(cdh, meta.compressedSize)
+            writeIntLE(cdh, meta.uncompressedSize)
+            writeShortLE(cdh, meta.nameBytes.size)
+            writeShortLE(cdh, 0) // extra len
+            writeShortLE(cdh, 0) // comment len
+            writeShortLE(cdh, 0) // disk start
+            writeShortLE(cdh, 0) // internal attrs
+            writeIntLE(cdh, 0) // external attrs
+            writeIntLE(cdh, meta.localHeaderOffset.toInt())
+            cdh.write(meta.nameBytes)
+            val cdhBytes = cdh.toByteArray()
+            out.write(cdhBytes)
+            centralSize += cdhBytes.size.toLong()
+          }
+
+          // End of Central Directory (EOCD)
+          val eocd = ByteArrayOutputStream(22)
+          writeIntLE(eocd, 0x06054B50)
+          writeShortLE(eocd, 0)
+          writeShortLE(eocd, 0)
+          writeShortLE(eocd, entryMetas.size)
+          writeShortLE(eocd, entryMetas.size)
+          writeIntLE(eocd, centralSize.toInt())
+          writeIntLE(eocd, centralStart.toInt())
+          writeShortLE(eocd, 0)
+          out.write(eocd.toByteArray())
+        }
+      }
+
+      if (outputApk.exists()) outputApk.delete()
+      if (!tempOut.renameTo(outputApk)) {
+        tempOut.copyTo(outputApk, overwrite = true)
+        tempOut.delete()
+      }
+      return verifyZipAlignment(outputApk)
+    } finally {
+      if (tempOut.exists()) tempOut.delete()
+    }
+  }
+
+  /**
+   * Merges a split APK bundle (.xapk / .apks / .apkm / .zip containing base.apk + split APKs)
+   * into a single aligned APK ready to inspect, patch, or sign.
+   * Returns the number of merged split APKs.
+   */
+  fun mergeSplitApkBundle(
+    bundleFile: File,
+    outputApk: File,
+    workRoot: File,
+  ): Int {
+    val stageDir = File(workRoot, "split_merge_${System.nanoTime()}").apply { mkdirs() }
+    val unalignedOut = File(stageDir, "merged_unaligned.apk")
+
+    try {
+      val splitFiles = mutableListOf<File>()
+      ZipFile(bundleFile).use { zip ->
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+          val e = entries.nextElement()
+          if (e.isDirectory || !e.name.endsWith(".apk", ignoreCase = true)) continue
+          val safeName = File(e.name).name
+          val dest = File(stageDir, "${splitFiles.size}_$safeName")
+          zip.getInputStream(e).use { input ->
+            FileOutputStream(dest).buffered().use { out -> input.copyTo(out) }
+          }
+          splitFiles += dest
+        }
+      }
+      if (splitFiles.isEmpty()) {
+        throw IllegalArgumentException("No se encontraron archivos APK dentro de ${bundleFile.name}")
+      }
+
+      // Ensure base.apk is merged first so AndroidManifest.xml and resources.arsc come from base.
+      splitFiles.sortWith(compareBy<File> { f ->
+        val lower = f.name.lowercase()
+        when {
+          "base" in lower -> 0
+          "main" in lower -> 1
+          else -> 2
+        }
+      }.thenBy { it.name.lowercase() })
+
+      val mergedEntries = LinkedHashMap<String, ByteArray>()
+      var nextDexNumber = 1
+      val dexRegex = Regex("""^classes\d*\.dex$""")
+
+      // Pre-count dex files from base.apk so split dex entries never overwrite base dexes.
+      ZipFile(splitFiles.first()).use { baseZip ->
+        val en = baseZip.entries()
+        while (en.hasMoreElements()) {
+          val e = en.nextElement()
+          if (e.isDirectory || isSignatureArtifact(e.name)) continue
+          if (dexRegex.matches(e.name)) {
+            val num = e.name.removePrefix("classes").removeSuffix(".dex").toIntOrNull() ?: 1
+            if (num >= nextDexNumber) nextDexNumber = num + 1
+          }
+          mergedEntries[e.name] = baseZip.getInputStream(e).use { it.readBytes() }
+        }
+      }
+
+      for (splitApk in splitFiles.drop(1)) {
+        ZipFile(splitApk).use { splitZip ->
+          val en = splitZip.entries()
+          while (en.hasMoreElements()) {
+            val e = en.nextElement()
+            if (e.isDirectory || isSignatureArtifact(e.name)) continue
+            // Skip duplicate split manifests/arsc unless missing
+            if (e.name == "AndroidManifest.xml" && e.name in mergedEntries) continue
+            if (e.name == "resources.arsc" && e.name in mergedEntries) continue
+
+            val targetName = if (dexRegex.matches(e.name)) {
+              val renamed = if (nextDexNumber == 1) "classes.dex" else "classes$nextDexNumber.dex"
+              nextDexNumber++
+              renamed
+            } else {
+              e.name
+            }
+            if (targetName !in mergedEntries) {
+              mergedEntries[targetName] = splitZip.getInputStream(e).use { it.readBytes() }
+            }
+          }
+        }
+      }
+
+      ZipOutputStream(FileOutputStream(unalignedOut)).use { zos ->
+        for ((name, data) in mergedEntries) {
+          writeZipEntry(zos, name, data, shouldStoreUncompressed(name))
+        }
+      }
+
+      outputApk.parentFile?.mkdirs()
+      zipAlignApk(unalignedOut, outputApk)
+      return splitFiles.size
+    } finally {
+      runCatching { stageDir.deleteRecursively() }
+    }
+  }
+
+  private data class AlignedCentralEntry(
+    val nameBytes: ByteArray,
+    val method: Int,
+    val crc: Int,
+    val compressedSize: Int,
+    val uncompressedSize: Int,
+    val localHeaderOffset: Long,
+  )
+
+  private fun readShortLE(buf: ByteArray, offset: Int): Int {
+    return (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
+  }
+
+  private fun readIntLE(buf: ByteArray, offset: Int): Int {
+    return (buf[offset].toInt() and 0xFF) or
+      ((buf[offset + 1].toInt() and 0xFF) shl 8) or
+      ((buf[offset + 2].toInt() and 0xFF) shl 16) or
+      ((buf[offset + 3].toInt() and 0xFF) shl 24)
+  }
+
+  private fun writeShortLE(out: ByteArrayOutputStream, v: Int) {
+    out.write(v and 0xFF)
+    out.write((v ushr 8) and 0xFF)
+  }
+
+  private fun writeIntLE(out: ByteArrayOutputStream, v: Int) {
+    out.write(v and 0xFF)
+    out.write((v ushr 8) and 0xFF)
+    out.write((v ushr 16) and 0xFF)
+    out.write((v ushr 24) and 0xFF)
   }
 
   private fun digestHex(bytes: ByteArray, algorithm: String): String {

@@ -131,6 +131,14 @@ fun ApkInspectorDialog(
           InfoChip(stringResource(R.string.chip_size, formatSize(summary.fileSizeBytes)))
           summary.versionName?.let { InfoChip("v$it (${summary.versionCode ?: "?"})") }
           InfoChip(stringResource(R.string.chip_dex_and_files, summary.dexFiles.size, summary.entryCount))
+          summary.zipAlignReport?.let { align ->
+            val ok = align.isAligned4Byte && align.isNativeLibsAligned
+            InfoChip(
+              stringResource(
+                if (ok) R.string.zipalign_chip_ok else R.string.zipalign_chip_warn
+              )
+            )
+          }
         }
 
         // Signature Status Card

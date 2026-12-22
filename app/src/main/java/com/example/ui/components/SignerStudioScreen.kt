@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.KeystoreProfile
 import com.example.model.SignatureReport
+import com.example.model.ZipAlignReport
 import com.example.ui.theme.JetBrainsMonoFamily
 import java.io.File
 
@@ -59,6 +60,7 @@ import java.io.File
 fun SignerStudioScreen(
   selectedApkPath: String?,
   verification: SignatureReport?,
+  zipAlign: ZipAlignReport? = null,
   keystoreProfiles: List<KeystoreProfile>,
   selectedKeystoreId: String?,
   signV1: Boolean,
@@ -68,6 +70,7 @@ fun SignerStudioScreen(
   workspaceApks: List<File>,
   onPickApkFile: (File) -> Unit,
   onImportExternalApk: () -> Unit,
+  onZipAlignApk: () -> Unit = {},
   onSelectKeystore: (String) -> Unit,
   onToggleSchemes: (Boolean, Boolean, Boolean) -> Unit,
   onSignApk: () -> Unit,
@@ -169,6 +172,56 @@ fun SignerStudioScreen(
               }
               rep.sha256Fingerprint?.let {
                 Text("SHA-256: $it", style = MaterialTheme.typography.labelSmall, fontFamily = JetBrainsMonoFamily)
+              }
+            }
+          }
+        }
+
+        // ZipAlign Report & Action
+        zipAlign?.let { align ->
+          val allAligned = align.isAligned4Byte && align.isNativeLibsAligned
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (allAligned) {
+              MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+            } else {
+              MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+            },
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = if (allAligned) Icons.Default.CheckCircle else Icons.Default.Warning,
+                contentDescription = null,
+                tint = if (allAligned) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = stringResource(
+                    if (allAligned) R.string.zipalign_status_ok else R.string.zipalign_status_needed
+                  ),
+                  style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                  text = stringResource(
+                    R.string.zipalign_status_details,
+                    align.checkedStoredEntries,
+                    align.unalignedEntries.size,
+                  ),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              TextButton(
+                onClick = onZipAlignApk,
+                enabled = !isSigning && selectedApkPath != null,
+                modifier = Modifier.testTag("signer_zipalign_btn"),
+              ) {
+                Text(stringResource(R.string.btn_zipalign_now))
               }
             }
           }

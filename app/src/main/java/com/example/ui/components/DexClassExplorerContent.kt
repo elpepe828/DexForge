@@ -27,8 +27,10 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.DexClassInfo
 import com.example.model.DexEditorState
+import com.example.model.DexReferenceHit
 import com.example.model.DexSearchScope
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlin.math.abs
@@ -80,6 +83,7 @@ data class DexSearchMatch(
   val cls: DexClassInfo,
   val matchedClass: Boolean,
   val matchedMethods: List<String>,
+  val matchedFields: List<String> = emptyList(),
   val rank: Int,
 )
 
@@ -171,11 +175,30 @@ fun searchDexClasses(
       }
     }
 
-    if (matchedClass || matchedMethods.isNotEmpty()) {
+    val matchedFields = mutableListOf<String>()
+    if (scope == DexSearchScope.ALL || scope == DexSearchScope.FIELDS) {
+      val scoredFields = mutableListOf<Pair<Int, String>>()
+      for (fieldName in cls.fieldNames) {
+        val fRank = scoreIdentifierMatch(fieldName, query, tokens)
+        if (fRank != null) {
+          scoredFields += (fRank to fieldName)
+          if (fRank < bestRank) bestRank = fRank
+        }
+      }
+      if (scoredFields.isNotEmpty()) {
+        scoredFields.sortWith(compareBy({ it.first }, { it.second.lowercase() }))
+        for ((_, name) in scoredFields) {
+          matchedFields += name
+        }
+      }
+    }
+
+    if (matchedClass || matchedMethods.isNotEmpty() || matchedFields.isNotEmpty()) {
       matches += DexSearchMatch(
         cls = cls,
         matchedClass = matchedClass,
         matchedMethods = matchedMethods,
+        matchedFields = matchedFields,
         rank = bestRank,
       )
     }
@@ -243,6 +266,9 @@ fun DexClassExplorerView(
   onSwitchDexEntry: (String) -> Unit,
   onSearchQueryChange: (String) -> Unit,
   onSearchScopeChange: (DexSearchScope) -> Unit,
+  onSelectReferenceHit: (DexReferenceHit) -> Unit = {},
+  onOpenMappingManager: () -> Unit = {},
+  onOpenPatchHistory: () -> Unit = {},
   onReturnToOpenClass: () -> Unit,
   onRequestSaveAndSign: () -> Unit,
   onCloseEditor: () -> Unit,
@@ -300,6 +326,28 @@ fun DexClassExplorerView(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
+            )
+          }
+
+          IconButton(
+            onClick = onOpenMappingManager,
+            modifier = Modifier.size(48.dp).testTag("explorer_mapping_btn"),
+          ) {
+            Icon(
+              Icons.Default.SwapHoriz,
+              contentDescription = stringResource(R.string.dialog_mapping_title),
+              tint = if (state.mappingCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          IconButton(
+            onClick = onOpenPatchHistory,
+            modifier = Modifier.size(48.dp).testTag("explorer_history_btn"),
+          ) {
+            Icon(
+              Icons.Default.History,
+              contentDescription = stringResource(R.string.dialog_patch_history_title),
+              tint = if (state.patchHistory.isNotEmpty()) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
 
@@ -389,9 +437,12 @@ fun DexClassExplorerView(
         patchedClassNames = state.patchedClassNames,
         searchQuery = state.searchQuery,
         searchScope = state.searchScope,
+        referenceHits = state.referenceHits,
+        isSearchingReferences = state.isSearchingReferences,
         activeDexEntry = state.activeDexEntry,
         onSearchChange = onSearchQueryChange,
         onSearchScopeChange = onSearchScopeChange,
+        onSelectReferenceHit = onSelectReferenceHit,
         onOpenPackageFolder = onOpenPackageFolder,
         onNavigateUpFolder = onNavigateUpFolder,
         onSelectClass = onSelectClass,
@@ -444,9 +495,12 @@ fun DexPackageBrowserContent(
   patchedClassNames: Set<String>,
   searchQuery: String,
   searchScope: DexSearchScope,
+  referenceHits: List<DexReferenceHit> = emptyList(),
+  isSearchingReferences: Boolean = false,
   activeDexEntry: String,
   onSearchChange: (String) -> Unit,
   onSearchScopeChange: (DexSearchScope) -> Unit,
+  onSelectReferenceHit: (DexReferenceHit) -> Unit = {},
   onOpenPackageFolder: (String) -> Unit,
   onNavigateUpFolder: () -> Unit,
   onSelectClass: (DexClassInfo) -> Unit,
@@ -454,9 +508,11 @@ fun DexPackageBrowserContent(
 ) {
   val trimmedQuery = searchQuery.trim()
   val isSearching = trimmedQuery.isNotEmpty()
+  val isReferenceScope = searchScope == DexSearchScope.STRINGS || searchScope == DexSearchScope.USAGES
 
   val searchMatches = remember(classes, trimmedQuery, searchScope) {
-    searchDexClasses(classes, trimmedQuery, searchScope)
+    if (isReferenceScope) emptyList()
+    else searchDexClasses(classes, trimmedQuery, searchScope)
   }
 
   val listing = remember(classes, currentPackagePath, patchedClassNames) {
@@ -475,6 +531,9 @@ fun DexPackageBrowserContent(
               DexSearchScope.ALL -> R.string.hint_search_all
               DexSearchScope.CLASSES -> R.string.hint_search_class_or_pkg
               DexSearchScope.METHODS -> R.string.hint_search_methods
+              DexSearchScope.FIELDS -> R.string.hint_search_fields
+              DexSearchScope.STRINGS -> R.string.hint_search_strings
+              DexSearchScope.USAGES -> R.string.hint_search_usages
             }
           )
         )
@@ -494,7 +553,7 @@ fun DexPackageBrowserContent(
         .testTag("dex_class_search_input"),
     )
 
-    // Search Scope Selector (All / Classes only / Methods inside classes)
+    // Search Scope Selector (All / Classes / Methods / Fields / Strings / Usages)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -507,19 +566,37 @@ fun DexPackageBrowserContent(
         selected = searchScope == DexSearchScope.ALL,
         onClick = { onSearchScopeChange(DexSearchScope.ALL) },
         label = { Text(stringResource(R.string.search_scope_all)) },
-        modifier = Modifier.height(32.dp).testTag("dex_search_scope_all"),
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_all"),
       )
       FilterChip(
         selected = searchScope == DexSearchScope.CLASSES,
         onClick = { onSearchScopeChange(DexSearchScope.CLASSES) },
         label = { Text(stringResource(R.string.search_scope_classes)) },
-        modifier = Modifier.height(32.dp).testTag("dex_search_scope_classes"),
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_classes"),
       )
       FilterChip(
         selected = searchScope == DexSearchScope.METHODS,
         onClick = { onSearchScopeChange(DexSearchScope.METHODS) },
         label = { Text(stringResource(R.string.search_scope_methods)) },
-        modifier = Modifier.height(32.dp).testTag("dex_search_scope_methods"),
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_methods"),
+      )
+      FilterChip(
+        selected = searchScope == DexSearchScope.FIELDS,
+        onClick = { onSearchScopeChange(DexSearchScope.FIELDS) },
+        label = { Text(stringResource(R.string.search_scope_fields)) },
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_fields"),
+      )
+      FilterChip(
+        selected = searchScope == DexSearchScope.STRINGS,
+        onClick = { onSearchScopeChange(DexSearchScope.STRINGS) },
+        label = { Text(stringResource(R.string.search_scope_strings)) },
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_strings"),
+      )
+      FilterChip(
+        selected = searchScope == DexSearchScope.USAGES,
+        onClick = { onSearchScopeChange(DexSearchScope.USAGES) },
+        label = { Text(stringResource(R.string.search_scope_usages)) },
+        modifier = Modifier.height(34.dp).testTag("dex_search_scope_usages"),
       )
     }
 
@@ -567,8 +644,9 @@ fun DexPackageBrowserContent(
         }
       }
     } else {
+      val count = if (isReferenceScope) referenceHits.size else searchMatches.size
       Text(
-        text = stringResource(R.string.search_matches_count, searchMatches.size, activeDexEntry),
+        text = stringResource(R.string.search_matches_count, count, activeDexEntry),
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
@@ -580,12 +658,40 @@ fun DexPackageBrowserContent(
     LazyColumn(
       modifier = Modifier.fillMaxSize().testTag("dex_package_browser_list"),
     ) {
-      if (isSearching) {
+      if (isSearching && isReferenceScope) {
+        if (isSearchingReferences) {
+          item {
+            Box(
+              modifier = Modifier.fillMaxWidth().padding(32.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              CircularProgressIndicator()
+            }
+          }
+        } else if (trimmedQuery.length < 2) {
+          item {
+            EmptyBrowserNotice(stringResource(R.string.search_min_chars_notice))
+          }
+        } else if (referenceHits.isEmpty()) {
+          item {
+            EmptyBrowserNotice(stringResource(R.string.empty_usages_results, trimmedQuery))
+          }
+        } else {
+          items(referenceHits) { hit ->
+            DexReferenceHitRow(hit = hit, onClick = { onSelectReferenceHit(hit) })
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+          }
+        }
+      } else if (isSearching) {
         if (searchMatches.isEmpty()) {
           item {
             EmptyBrowserNotice(
               stringResource(
-                if (searchScope == DexSearchScope.METHODS) R.string.empty_search_methods else R.string.empty_search_classes,
+                when (searchScope) {
+                  DexSearchScope.METHODS -> R.string.empty_search_methods
+                  DexSearchScope.FIELDS -> R.string.empty_search_fields
+                  else -> R.string.empty_search_classes
+                },
                 trimmedQuery,
               )
             )
@@ -598,6 +704,7 @@ fun DexPackageBrowserContent(
               isSelected = match.cls.fullName == selectedClass?.fullName,
               isPatched = match.cls.fullName in patchedClassNames,
               matchedMethods = match.matchedMethods,
+              matchedFields = match.matchedFields,
               onClick = { onSelectClass(match.cls) },
             )
             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -766,6 +873,7 @@ private fun DexClassRow(
   isSelected: Boolean,
   isPatched: Boolean,
   matchedMethods: List<String> = emptyList(),
+  matchedFields: List<String> = emptyList(),
   onClick: () -> Unit,
 ) {
   Row(
@@ -869,6 +977,20 @@ private fun DexClassRow(
           style = MaterialTheme.typography.labelSmall,
           fontFamily = JetBrainsMonoFamily,
           color = MaterialTheme.colorScheme.primary,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.padding(top = 2.dp),
+        )
+      }
+
+      if (matchedFields.isNotEmpty()) {
+        val preview = matchedFields.take(4).joinToString(", ") +
+          if (matchedFields.size > 4) " (+${matchedFields.size - 4})" else ""
+        Text(
+          text = stringResource(R.string.matched_fields_preview, preview),
+          style = MaterialTheme.typography.labelSmall,
+          fontFamily = JetBrainsMonoFamily,
+          color = MaterialTheme.colorScheme.tertiary,
           maxLines = 2,
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.padding(top = 2.dp),

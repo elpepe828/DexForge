@@ -80,6 +80,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.ui.components.ApkInspectorDialog
+import com.example.ui.components.AssetPreviewDialog
 import com.example.ui.components.FilePaneCard
 import com.example.ui.components.JavaCodeEditorScreen
 import com.example.ui.components.SignerStudioScreen
@@ -169,6 +170,14 @@ private fun DexForgeAppBody(
     }
   }
 
+  val importMappingLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) {
+      viewModel.importMappingFromUri(uri)
+    }
+  }
+
   LaunchedEffect(state.pendingExportFile) {
     state.pendingExportFile?.let { file ->
       exportFileLauncher.launch(file.name)
@@ -188,6 +197,7 @@ private fun DexForgeAppBody(
     JavaCodeEditorScreen(
       state = dexEd,
       onSelectClass = viewModel::selectDexClass,
+      onSelectClassByName = viewModel::selectDexClassByName,
       onOpenPackageFolder = viewModel::openDexPackageFolder,
       onNavigateUpFolder = viewModel::navigateUpDexPackageFolder,
       onOpenClassBrowser = viewModel::openClassBrowser,
@@ -197,6 +207,15 @@ private fun DexForgeAppBody(
       onSwitchDexEntry = viewModel::switchActiveDexEntry,
       onSearchQueryChange = viewModel::setDexSearchQuery,
       onSearchScopeChange = viewModel::setDexSearchScope,
+      onFindUsages = viewModel::findUsagesOfSymbol,
+      onDismissUsages = viewModel::dismissUsagesDialog,
+      onJumpToLine = viewModel::requestJumpToLine,
+      onClearJumpToLine = viewModel::clearJumpToLineRequest,
+      onImportMappingFile = { importMappingLauncher.launch(arrayOf("text/plain", "*/*")) },
+      onImportMappingText = viewModel::importMappingText,
+      onExportMapping = viewModel::exportCurrentMapping,
+      onClearMapping = viewModel::clearCurrentMapping,
+      onRevertPatchedClass = viewModel::revertPatchedClass,
       onModeChange = viewModel::setDecompilerMode,
       onCodeChange = viewModel::updateJavaEditorCode,
       onUndo = viewModel::undoJavaEdit,
@@ -456,6 +475,7 @@ private fun DexForgeAppBody(
               SignerStudioScreen(
                 selectedApkPath = state.signerApkPath,
                 verification = state.signerVerification,
+                zipAlign = state.signerZipAlign,
                 keystoreProfiles = state.keystoreProfiles,
                 selectedKeystoreId = state.selectedKeystoreId,
                 signV1 = state.signV1,
@@ -467,6 +487,7 @@ private fun DexForgeAppBody(
                 },
                 onPickApkFile = viewModel::pickApkForSigner,
                 onImportExternalApk = { importFileLauncher.launch(arrayOf("*/*")) },
+                onZipAlignApk = viewModel::zipAlignCurrentTargetApk,
                 onSelectKeystore = viewModel::selectKeystore,
                 onToggleSchemes = viewModel::setSignSchemes,
                 onSignApk = viewModel::signCurrentTargetApk,
@@ -511,6 +532,14 @@ private fun DexForgeAppBody(
       onOpenSigner = { viewModel.sendApkToSigner(summary.apkFilePath) },
       onExportApk = viewModel::requestExportToDevice,
       onShareApk = shareFile,
+    )
+  }
+
+  // Image / Font Asset Preview Modal
+  state.assetPreview?.let { preview ->
+    AssetPreviewDialog(
+      preview = preview,
+      onDismiss = viewModel::closeAssetPreview,
     )
   }
 
@@ -570,6 +599,7 @@ private fun PaneWrapper(
     onRenameItem = { entry, newName -> viewModel.renameEntry(paneId, entry, newName) },
     onOpenApkInDexEditor = { viewModel.openApkInDexEditor(it.absolutePath) },
     onOpenArchiveAsFolder = { viewModel.openArchiveInPane(paneId, it) },
+    onMergeSplitBundle = viewModel::mergeSplitBundle,
     onSignApk = { viewModel.sendApkToSigner(it.absolutePath) },
     onExportFile = viewModel::requestExportToDevice,
     onShareFile = onShareFile,

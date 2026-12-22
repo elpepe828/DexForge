@@ -25,6 +25,7 @@ class WorkspaceRepository(private val context: Context) {
   val projectsDir: File = File(workspaceRoot, "Proyectos").apply { mkdirs() }
   val keystoresDir: File = File(workspaceRoot, "Firmas").apply { mkdirs() }
   val exportsDir: File = File(workspaceRoot, "Exportados").apply { mkdirs() }
+  val mappingsDir: File = File(context.filesDir, "mappings").apply { mkdirs() }
   val cacheDir: File = File(context.cacheDir, "dexforge_work").apply { mkdirs() }
   private val profilesFile = File(context.filesDir, "keystore_profiles.json")
   private val prefs = context.getSharedPreferences("dexforge_workspace", Context.MODE_PRIVATE)

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.dexforge.vkqrmp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 10
-    versionName = "10.0"
+    versionCode = 11
+    versionName = "11.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -155,6 +155,8 @@ dependencies {
   implementation(libs.jadx.core)
   implementation(libs.jadx.dex.input)
   implementation(libs.smali.dexlib2)
+  implementation(libs.smali.asm)
+  implementation(libs.smali.baksmali)
   implementation(libs.apksig)
   implementation(libs.ecj)
   implementation(libs.dalvik.dx)
